@@ -73,6 +73,7 @@ from hankpdf.engine.geometry import (
     PlacedImage,
     scan_page_geometry,
 )
+from hankpdf.engine.proof_sampling import sample_proof_image
 from hankpdf.engine.render_plan import MIN_RASTER_LONG_SIDE_PX
 from hankpdf.engine.sanitize import resolve_inherited
 from hankpdf.exceptions import TotalTimeoutError
@@ -253,8 +254,7 @@ CONTINUOUS_MAX_FLAT_FRACTION: Final = 0.5
 CONTINUOUS_SAMPLE_PIXELS: Final = 4_000_000
 
 # The render check renders at most this many pixels at once. A larger
-# image is rendered in horizontal bands (bitonal) or at a lower scale
-# (CMYK, where the check is an SSIM floor).
+# image is rendered in native horizontal bands and reduced on a common grid.
 RENDER_CHECK_MAX_PIXELS: Final = 16_000_000
 
 # The resource walk that runs when the content scan is incomplete visits
@@ -1824,11 +1824,15 @@ def _render_band(
         bitmap.close()
 
 
-def _render_whole(page: pdfium.PdfPage, width: int, height: int, scale: float) -> np.ndarray:
-    return np.concatenate(
-        [_render_band(page, height, scale, band) for band in _bands(width, height, scale)],
-        axis=0,
-    )
+def _sample_proof_page(
+    page: pdfium.PdfPage, native: tuple[int, int], edited: tuple[int, int]
+) -> Image.Image:
+    def read(top: int, bottom: int) -> Image.Image:
+        if native[0] * (bottom - top) > RENDER_CHECK_MAX_PIXELS:
+            raise _KeepError(KEEP_RENDER_CHECK)
+        return Image.fromarray(_render_band(page, native[1], 1.0, (top, bottom)))
+
+    return sample_proof_image(read, native, edited, RENDER_CHECK_MAX_PIXELS)
 
 
 def _draws_nothing(page: pdfium.PdfPage, width: int, height: int, scale: float) -> bool:
@@ -1868,15 +1872,12 @@ def _prove_identical(source: pikepdf.Stream, edit: StreamEdit, smask: StreamEdit
 
 
 def _source_render(source: pikepdf.Stream, size: tuple[int, int]) -> tuple[Image.Image, np.ndarray]:
+    """Render the reference at the candidate's edit size on its common proof grid."""
     before, width, height = _one_image_pdf(source, None, None)
-    scale = min(1.0, math.sqrt(RENDER_CHECK_MAX_PIXELS / max(1, width * height)))
     with _one_page(before) as page:
-        rgb = _render_whole(page, width, height, scale)
-        if np.all(rgb == 255) and _draws_nothing(page, width, height, scale):  # noqa: PLR2004
+        image = _sample_proof_page(page, (width, height), size)
+        if np.all(np.asarray(image) == 255) and _draws_nothing(page, width, height, 1.0):  # noqa: PLR2004
             raise _KeepError(KEEP_RENDER_EMPTY)
-    image = Image.fromarray(rgb)
-    if image.size != size:
-        image = image.resize(size, _DOWNSAMPLE_FILTER)
     return image, np.asarray(image).mean(axis=(0, 1))
 
 
@@ -1892,14 +1893,10 @@ def _prove_floor(
 ) -> None:
     """Prove a lossy replacement on pdfium's renders: the floor of its rule must hold.
 
-    The source page is rendered at one pixel per source pixel (at most
-    :data:`RENDER_CHECK_MAX_PIXELS`: a larger image at a lower scale) and,
-    for a downsample, reduced with the same area filter that made the edit.
-    The edited image is drawn on a page of its own pixel size and rendered
-    at one pixel per pixel (the same bound), so pdfium decodes it without a
-    resample. So the floor judges what pdfium shows of both streams, at the
-    resolution of the use that needs the most pixels (the size of the
-    edit), not our own decode of them.
+    Render both images natively in bounded bands. Reduce the source to
+    the edit's own resolution with the area filter that made the edit.
+    If the edit exceeds the proof budget, reduce both rasters from that
+    same grid before scoring them.
 
     The floor: the three guard floors (``mean_only``: the mean floor only,
     the CMYK rule), and no RGB channel mean moves by more than
@@ -1907,15 +1904,12 @@ def _prove_floor(
     ``render-check-failed`` or ``render-proof-empty``.
     """
     after, aw, ah = _one_image_pdf(source, edit, smask, own_size=True)
-    scale_after = min(1.0, math.sqrt(RENDER_CHECK_MAX_PIXELS / max(1, aw * ah)))
     with _one_page(after) as page_b:
-        b = _render_whole(page_b, aw, ah, scale_after)
-    ref, source_mean = source_render((b.shape[1], b.shape[0]))
-    shift = float(np.abs(source_mean - b.mean(axis=(0, 1))).max())
+        cand = _sample_proof_page(page_b, (aw, ah), (aw, ah))
+    ref, source_mean = source_render((aw, ah))
+    shift = float(np.abs(source_mean - np.asarray(cand).mean(axis=(0, 1))).max())
     if shift > _RENDER_MAX_MEAN_SHIFT:
         raise _KeepError(KEEP_RENDER_CHECK)
-    cand = Image.fromarray(b)
-    del b
     if grey:
         ref, cand = ref.convert("L"), cand.convert("L")
     if mean_only:
