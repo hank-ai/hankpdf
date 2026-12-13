@@ -2330,6 +2330,7 @@ def _retry_rendered_jpeg(
     *,
     max_bytes: int,
     high: int,
+    low: int = JPEG_MIN_QUALITY,
 ) -> StreamEdit | None:
     """Search for a smaller JPEG that meets both the sample and PDFium floors.
 
@@ -2369,7 +2370,7 @@ def _retry_rendered_jpeg(
         return True
 
     for sampling in choices:
-        _bisect_quality(min(JPEG_MIN_QUALITY, high), high, partial(enough, sampling=sampling))
+        _bisect_quality(min(low, high), high, partial(enough, sampling=sampling))
     return best
 
 
@@ -2528,6 +2529,12 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
                 if other_reason in _LOSSLESS_REPLACE:
                     limit = min(limit, int((1.0 - JPEG_MIN_GAIN) * other.stored_length))
             retry = _retry_rendered_jpeg(reference, settings, prove, max_bytes=limit, high=high)
+            if retry is None and not is_dct:
+                # Near-lossless JPEG can still beat a large lossless source.
+                # JPEG sources always retain their original quality ceiling.
+                retry = _retry_rendered_jpeg(
+                    reference, settings, prove, max_bytes=limit, low=JPEG_MAX_QUALITY + 1, high=100
+                )
             if retry is None:
                 continue
             edit = retry
