@@ -52,6 +52,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from functools import cache, partial
 from typing import Final, Literal
 
 import numpy as np
@@ -1401,6 +1402,7 @@ def _search_quantised(
     search stops at the first count that fails the guard or is not smaller
     than the one before. A form must also be at most ``size_limit`` bytes.
     """
+
     best: StreamEdit | None = None
     for colours in QUANTISE_COLOURS:
         quantised = _quantise(reference, colours, QUANTISE_METHOD, dither=False)
@@ -1865,12 +1867,26 @@ def _prove_identical(source: pikepdf.Stream, edit: StreamEdit, smask: StreamEdit
             raise _KeepError(KEEP_RENDER_EMPTY)
 
 
+def _source_render(source: pikepdf.Stream, size: tuple[int, int]) -> tuple[Image.Image, np.ndarray]:
+    before, width, height = _one_image_pdf(source, None, None)
+    scale = min(1.0, math.sqrt(RENDER_CHECK_MAX_PIXELS / max(1, width * height)))
+    with _one_page(before) as page:
+        rgb = _render_whole(page, width, height, scale)
+        if np.all(rgb == 255) and _draws_nothing(page, width, height, scale):  # noqa: PLR2004
+            raise _KeepError(KEEP_RENDER_EMPTY)
+    image = Image.fromarray(rgb)
+    if image.size != size:
+        image = image.resize(size, _DOWNSAMPLE_FILTER)
+    return image, np.asarray(image).mean(axis=(0, 1))
+
+
 def _prove_floor(
     source: pikepdf.Stream,
     edit: StreamEdit,
     smask: StreamEdit | None,
     floors: GuardFloors,
     *,
+    source_render: Callable[[tuple[int, int]], tuple[Image.Image, np.ndarray]],
     mean_only: bool,
     grey: bool,
 ) -> None:
@@ -1890,27 +1906,16 @@ def _prove_floor(
     :data:`_RENDER_MAX_MEAN_SHIFT` (a wrong colour transform). Raises keep:
     ``render-check-failed`` or ``render-proof-empty``.
     """
-    before, width, height = _one_image_pdf(source, None, None)
     after, aw, ah = _one_image_pdf(source, edit, smask, own_size=True)
-    full = min(1.0, math.sqrt(RENDER_CHECK_MAX_PIXELS / max(1, width * height)))
     scale_after = min(1.0, math.sqrt(RENDER_CHECK_MAX_PIXELS / max(1, aw * ah)))
     with _one_page(after) as page_b:
         b = _render_whole(page_b, aw, ah, scale_after)
-    with _one_page(before) as page_a:
-        a = _render_whole(page_a, width, height, full)
-        if np.all(a == 255) and _draws_nothing(page_a, width, height, full):  # noqa: PLR2004
-            raise _KeepError(KEEP_RENDER_EMPTY)
-    image_a = Image.fromarray(a)
-    del a
-    if image_a.size != (b.shape[1], b.shape[0]):
-        image_a = image_a.resize((b.shape[1], b.shape[0]), _DOWNSAMPLE_FILTER)
-    a = np.asarray(image_a)
-    shift = float(np.abs(a.astype(np.float64).mean(axis=(0, 1)) - b.mean(axis=(0, 1))).max())
+    ref, source_mean = source_render((b.shape[1], b.shape[0]))
+    shift = float(np.abs(source_mean - b.mean(axis=(0, 1))).max())
     if shift > _RENDER_MAX_MEAN_SHIFT:
         raise _KeepError(KEEP_RENDER_CHECK)
-    ref = Image.fromarray(a)
     cand = Image.fromarray(b)
-    del a, b
+    del b
     if grey:
         ref, cand = ref.convert("L"), cand.convert("L")
     if mean_only:
@@ -2296,7 +2301,6 @@ def _lossless_branch_forms(
         quantised = _search_quantised(reference, settings.floors, size, lossy_limit)
         if quantised is not None:
             lossy.append((quantised, REPLACE_LOSSLESS_TO_QUANTISED))
-            lossy_limit = min(lossy_limit, quantised.stored_length - 1)
     # Every 8-bit grey or RGB image is a JPEG candidate: the guard and
     # JPEG_MIN_GAIN against the best lossless form decide. (The
     # continuous-tone test only decides the flat-colour downsample.)
@@ -2323,6 +2327,56 @@ def _lossless_branch_forms(
 _LOSSLESS_REPLACE: Final = frozenset(
     {REPLACE_LOSSLESS_REDEFLATED, REPLACE_LOSSLESS_TO_INDEXED, REPLACE_JBIG2}
 )
+
+
+def _retry_rendered_jpeg(
+    reference: Image.Image,
+    settings: InplaceSettings,
+    prove: Callable[[StreamEdit], None],
+    *,
+    max_bytes: int,
+    high: int,
+) -> StreamEdit | None:
+    """Search for a smaller JPEG that meets both the sample and PDFium floors.
+
+    The first JPEG passed on Pillow samples, but a PDF reader can round a
+    decoded sample differently. Try the mode's allowed chroma choices.
+    For each, the bisection stops at
+    either a passing quality or the byte limit. Only a proved edit wins.
+    """
+    from hankpdf import check_abort  # noqa: PLC0415 - the worker owns the cancellation event
+
+    best: StreamEdit | None = None
+    floors = settings.floors
+    choices = settings.chroma_candidates if reference.mode == "RGB" else (0,)
+
+    def enough(quality: int, sampling: int) -> bool:
+        nonlocal best
+        check_abort()
+
+        try:
+            jpeg = _jpeg(reference, quality, sampling)
+            edit = _jpeg_edit(jpeg, reference, quality, sampling, reference.size)
+        except _EncodeError:
+            return True
+        if edit.stored_length > max_bytes or (best and edit.stored_length >= best.stored_length):
+            return True
+        with _decode_jpeg(jpeg) as decoded:
+            if reference.mode == "CMYK":
+                if _ssim(reference, decoded) < floors.mean:
+                    return False
+            elif not guard_scores(reference, decoded, floors).holds(floors):
+                return False
+        try:
+            prove(edit)
+        except _KeepError:
+            return False
+        best = edit
+        return True
+
+    for sampling in choices:
+        _bisect_quality(min(JPEG_MIN_QUALITY, high), high, partial(enough, sampling=sampling))
+    return best
 
 
 def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input kind
@@ -2358,6 +2412,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
     downsample = size != (src.width, src.height)
     mode = _PIL_MODES[components]
 
+    high = JPEG_MAX_QUALITY
     forms: list[tuple[StreamEdit, str]]
     if is_dct:
         parms = _single_parms(obj)
@@ -2431,27 +2486,60 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
     smaller = [f for f in forms if f[0].stored_length + smask_total < len(src.raw) + smask_len]
     if not smaller:
         raise _KeepError(KEEP_NOT_SMALLER)
-    # pdfium is the judge: the first form whose
-    # proof holds is used; when none holds, the image is kept.
+
+    # Use a smaller form only after its rendered output passes the guard.
+    @cache
+    def source_render(size: tuple[int, int]) -> tuple[Image.Image, np.ndarray]:
+        return _source_render(obj, size)
+
+    def prove(edit: StreamEdit) -> None:
+        _prove_floor(
+            obj,
+            edit,
+            smask_edit,
+            settings.floors,
+            source_render=source_render,
+            mean_only=is_cmyk,
+            grey=components == 1,
+        )
+
     refusal = KEEP_RENDER_CHECK
-    for edit, reason in smaller:
+    winner: tuple[StreamEdit, str] | None = None
+    for candidate, reason in smaller:
+        if winner is not None and candidate.stored_length >= winner[0].stored_length:
+            continue
+        edit = candidate
         try:
             if reason in _LOSSLESS_REPLACE and not downsample:
                 _prove_identical(obj, edit, smask_edit)
             else:
-                _prove_floor(
-                    obj,
-                    edit,
-                    smask_edit,
-                    settings.floors,
-                    mean_only=is_cmyk,
-                    grey=components == 1,
-                )
+                prove(edit)
         except _KeepError as k:
             refusal = k.reason
             if refusal == KEEP_RENDER_EMPTY:
-                break  # pdfium draws nothing of the source: no form can be proved
-            continue
+                break
+            if refusal != KEEP_RENDER_CHECK or reason not in {
+                REPLACE_JPEG_DOWNSAMPLED,
+                REPLACE_JPEG_REQUANTISED,
+                REPLACE_LOSSLESS_TO_JPEG,
+            }:
+                continue
+            limit = len(src.raw) + smask_len - smask_total - 1
+            # A quantised palette can fail its reader proof too. Only an
+            # accepted alternative constrains the retry, in addition to
+            # the normal minimum saving against the best lossless form.
+            if winner is not None:
+                limit = min(limit, winner[0].stored_length - 1)
+            for other, other_reason in forms:
+                if other_reason in _LOSSLESS_REPLACE:
+                    limit = min(limit, int((1.0 - JPEG_MIN_GAIN) * other.stored_length))
+            retry = _retry_rendered_jpeg(reference, settings, prove, max_bytes=limit, high=high)
+            if retry is None:
+                continue
+            edit = retry
+        winner = edit, reason
+    if winner is not None:
+        edit, reason = winner
         return ImageUpdate(
             path=path,
             role="image",
