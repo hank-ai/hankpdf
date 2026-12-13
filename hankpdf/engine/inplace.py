@@ -231,6 +231,10 @@ JBIG2_MIN_GAIN: Final = 0.05
 # flat areas grow faster than greyscale SSIM shows them.
 JPEG_MIN_QUALITY: Final = 20
 JPEG_MAX_QUALITY: Final = 95
+# Standard mode can use a coarser chroma table while leaving all luminance
+# coefficients at the quality that already passed. The colour tile guard
+# still measures the decoded result of each candidate.
+_MIN_CHROMA_QUALITY: Final = 15
 # A new JPEG stream is also stored with an outer /FlateDecode when that
 # saves at least this fraction of its bytes (the entropy coder of a JPEG
 # leaves repeated byte runs in large flat areas). The Flate layer is
@@ -329,6 +333,9 @@ class StreamEdit:
     # [/Indexed <the image's own /ColorSpace object> hival <lookup>], so the
     # base colour space (an ICC profile stream too) stays the same object.
     indexed: tuple[int, bytes] | None = None
+    # Uniform quality and subsampling of an accepted JPEG, for the optional
+    # chroma search. This metadata is never written into the PDF dictionary.
+    jpeg_parameters: tuple[int, int] | None = None
 
     @property
     def stored_length(self) -> int:
@@ -395,6 +402,7 @@ class InplaceSettings:
     # The chroma subsamplings an RGB JPEG search may use, first the mode's;
     # safe mode has 4:4:4 only.
     chroma_candidates: tuple[int, ...] = (0,)
+    search_chroma_tables: bool = False
 
     @property
     def floors(self) -> GuardFloors:
@@ -465,6 +473,7 @@ def settings_from_options(options: CompressOptions, *, chroma_subsampling: int) 
         luma_tile_floor=float(profile.luma_tile_floor),
         colour_tile_floor=float(profile.colour_tile_floor),
         chroma_candidates=candidates,
+        search_chroma_tables=options.mode == "standard",
     )
 
 
@@ -1111,7 +1120,11 @@ def _ssim(reference: Image.Image, candidate: Image.Image) -> float:
 
 
 def _jpeg(
-    image: Image.Image, quality: int, subsampling: int, *, progressive: bool = False
+    image: Image.Image,
+    quality: int | tuple[int, int],
+    subsampling: int,
+    *,
+    progressive: bool = False,
 ) -> bytes:
     """Encode ``image`` as JPEG with optimized Huffman tables.
 
@@ -2255,7 +2268,11 @@ _DOWNSAMPLE_FILTER: Final = Image.Resampling.BOX
 
 
 def _jpeg_edit(
-    jpeg: bytes, image: Image.Image, quality: int, subsampling: int, size: tuple[int, int]
+    jpeg: bytes,
+    image: Image.Image,
+    quality: int | tuple[int, int],
+    subsampling: int,
+    size: tuple[int, int],
 ) -> StreamEdit:
     """Return the smallest stored form of the chosen JPEG (same quality, same pixels).
 
@@ -2278,7 +2295,10 @@ def _jpeg_edit(
         else:
             forms.append(StreamEdit(data=plain, filter=_DCT))
     best = min(forms, key=lambda form: len(form.data))
-    return _sized_edit(best, size)
+    edit = _sized_edit(best, size)
+    if isinstance(quality, int):
+        edit = replace(edit, jpeg_parameters=(quality, subsampling))
+    return edit
 
 
 def _sized_edit(edit: StreamEdit, size: tuple[int, int]) -> StreamEdit:
@@ -2406,6 +2426,44 @@ def _retry_rendered_jpeg(
 
     for sampling in choices:
         _bisect_quality(min(low, high), high, partial(enough, sampling=sampling))
+    return best
+
+
+def _try_chroma_tables(
+    reference: Image.Image,
+    best: StreamEdit,
+    floors: GuardFloors,
+    prove: Callable[[StreamEdit], None],
+) -> StreamEdit:
+    """Keep luma and subsampling fixed while testing two cheaper chroma tables."""
+    from hankpdf import check_abort  # noqa: PLC0415
+
+    if best.jpeg_parameters is None or reference.mode != "RGB":
+        return best
+    quality, sampling = best.jpeg_parameters
+    # Probe a coarse chroma table first and a moderate one for sharper colour
+    # boundaries. They can coincide at the lower limit.
+    for chroma in dict.fromkeys(max(_MIN_CHROMA_QUALITY, quality - delta) for delta in (45, 12)):
+        if chroma >= quality:
+            continue
+        check_abort()
+        pair = (quality, chroma)
+        try:
+            jpeg = _jpeg(reference, pair, sampling)
+            candidate = _jpeg_edit(jpeg, reference, pair, sampling, reference.size)
+            if candidate.stored_length >= best.stored_length:
+                continue
+            with _decode_jpeg(jpeg) as decoded:
+                if not guard_scores(reference, decoded, floors).holds(floors):
+                    continue
+            prove(candidate)
+        except (_EncodeError, _KeepError):
+            continue
+        except _IMAGE_ERRORS:
+            # An optional decoder or renderer failure cannot discard the
+            # already qualified stream. Stop spending resources on this image.
+            return best
+        best = candidate
     return best
 
 
@@ -2589,6 +2647,8 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
         winner = edit, reason
     if winner is not None:
         edit, reason = winner
+        if settings.search_chroma_tables and not downsample and smask is None and mask is None:
+            edit = _try_chroma_tables(reference, edit, settings.floors, prove)
         return ImageUpdate(
             path=path,
             role="image",

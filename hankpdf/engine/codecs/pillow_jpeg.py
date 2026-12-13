@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import io
 import threading
+from functools import lru_cache
 from typing import Final
 
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, JpegImagePlugin
 
 #: The buffer of one save: this many times the raw sample bytes, plus slack.
 BUFFER_SAMPLE_FACTOR: Final = 2
@@ -47,10 +48,19 @@ def jpeg_buffer_size(image: Image.Image) -> int:
     return BUFFER_SAMPLE_FACTOR * image.size[0] * image.size[1] * channels + BUFFER_SLACK
 
 
+@lru_cache(maxsize=100)
+def _standard_tables(quality: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Read this Pillow build's standard luminance and chrominance tables once per quality."""
+    with Image.new("RGB", (8, 8)) as sample:
+        data = encode_jpeg(sample, quality=quality, subsampling=0, optimize=False)
+    with JpegImagePlugin.JpegImageFile(io.BytesIO(data)) as jpeg:
+        return tuple(jpeg.quantization[0]), tuple(jpeg.quantization[1])
+
+
 def encode_jpeg(
     image: Image.Image,
     *,
-    quality: int,
+    quality: int | tuple[int, int],
     subsampling: int,
     optimize: bool = True,
     progressive: bool = False,
@@ -60,6 +70,12 @@ def encode_jpeg(
     The output buffer is :func:`jpeg_buffer_size` (see the module text).
     An encoder error still raises ``OSError``: the caller decides.
     """
+    # Pillow interprets a numeric quality alongside explicit tables as a second
+    # scaling factor. Its default (-1) writes our two standard tables verbatim.
+    tables = None
+    if isinstance(quality, tuple):
+        tables = (_standard_tables(quality[0])[0], _standard_tables(quality[1])[1])
+        quality = -1
     buf = io.BytesIO()
     with _MAXBLOCK_LOCK:
         previous = ImageFile.MAXBLOCK
@@ -69,6 +85,7 @@ def encode_jpeg(
                 buf,
                 format="JPEG",
                 quality=quality,
+                qtables=tables,
                 subsampling=subsampling,
                 optimize=optimize,
                 progressive=progressive,
