@@ -202,14 +202,12 @@ _MIN_WORKER_CAP_BYTES = 256 * 1024**2
 # Share of the host's available RAM that all workers together may use.
 _AGGREGATE_BUDGET_FRACTION = 0.7
 # Per-page memory need model: base + factor x (width_px x height_px x 3).
-# Calibrated 2026-11-10 on four real page sizes with this pipeline
-# (peak worker RSS at raster sizes of 4.2, 8.4, 20.2 and 36.0 megapixels:
-# 285, 374, 827 and 1521 MB). The least-squares fit is 70 MB + 13.2 x
-# raster bytes with residuals within 47 MB. The constants below sit above
-# every measured point, so a worker that gets this much is not killed by
-# the RSS watchdog. tests/unit/test_worker_planning.py pins the four points.
+# December 2026 calibration on 4.2, 8.4, 20.2 and 36.0 Mpx detailed pages:
+# peak RSS 454, 898, 1760 and 2912 MiB (rounded up). The ink split and
+# the native allocator's reusable buffers are part of the page's cost.
+# At 300 DPI US Letter, the 100-page run reached its peak by page 20.
 _PAGE_NEED_BASE_BYTES = 200 * 1024**2
-_PAGE_NEED_RASTER_FACTOR = 14
+_PAGE_NEED_RASTER_FACTOR = 32
 # Worker death exit codes that signal kernel-level memory-cap kill.
 _KERNEL_CAP_KILL_EXITCODES_UNIX = {-9, 137}  # SIGKILL or 128+9
 _STATUS_QUOTA_EXCEEDED = 0xC0000044  # Windows: Job Object kill exit code
@@ -1663,7 +1661,11 @@ def _mrc_compose(
     from hankpdf.engine.compose import compose_mrc_page
     from hankpdf.engine.foreground import extract_foreground, is_effectively_monochrome
 
-    fg = extract_foreground(raster, mask=mask)
+    # Each ink layer already has its paint colour. Only the single-mask
+    # fallback needs the median of the RGB samples under the mask.
+    ink_color = (
+        ink_layers[0].color if ink_layers else extract_foreground(raster, mask=mask).ink_color
+    )
     bg = (
         background
         if background is not None
@@ -1678,8 +1680,8 @@ def _mrc_compose(
         "grayscale" if (force_grayscale or is_effectively_monochrome(bg)) else "rgb"
     )
     return compose_mrc_page(
-        foreground=fg.image,
-        foreground_color=fg.ink_color,
+        foreground=mask,
+        foreground_color=ink_color,
         mask=mask,
         background=bg,
         page_width_pt=width_pt,
@@ -2598,10 +2600,14 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
                 page_height_pt=height_pt,
             )
         elif strategy in FLAT_PAPER_ROUTES and _paper is not None:
-            fg = extract_foreground(raster, mask=mask)
+            ink_color = (
+                _ink_layers[0].color
+                if _ink_layers
+                else extract_foreground(raster, mask=mask).ink_color
+            )
             composed = compose_text_only_page(
                 mask=mask,
-                foreground_color=fg.ink_color,
+                foreground_color=ink_color,
                 paper_color=_paper,
                 page_width_pt=width_pt,
                 page_height_pt=height_pt,

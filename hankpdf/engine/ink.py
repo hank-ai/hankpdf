@@ -140,17 +140,10 @@ def _to_weighted_lab(rgb: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     """Return (L / weight, a, b) for RGB colours in 0-255, shape (n, 3)."""
     if rgb.size == 0:
         return np.zeros((0, 3), dtype=np.float32)
-    lab = cv2.cvtColor((rgb / 255.0).reshape(-1, 1, 3).astype(np.float32), cv2.COLOR_RGB2LAB)
-    out: npt.NDArray[np.float32] = np.asarray(lab, dtype=np.float32).reshape(-1, 3).copy()
+    lab = cv2.cvtColor((rgb / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2LAB)
+    out: npt.NDArray[np.float32] = np.asarray(lab, dtype=np.float32).reshape(-1, 3)
     out[:, 0] /= _LIGHTNESS_WEIGHT
     return out
-
-
-def _group_starts(sorted_labels: npt.NDArray[np.int64], n: int) -> npt.NDArray[np.int64]:
-    """Return the start index of each label 0..n-1 in a sorted label array."""
-    counts = np.bincount(sorted_labels, minlength=n)
-    starts: npt.NDArray[np.int64] = np.concatenate(([0], np.cumsum(counts)[:-1])).astype(np.int64)
-    return starts
 
 
 def _component_colours(
@@ -173,8 +166,8 @@ def _component_colours(
     sel = interior & use_interior[labels]
     if sel.any():
         lab_i = labels[sel]
-        starts = _group_starts(np.sort(lab_i), n)
         counts = np.bincount(lab_i, minlength=n)
+        starts = np.cumsum(counts) - counts
         for ch in range(3):
             order = np.lexsort((rgb[sel, ch], lab_i))
             values = rgb[sel, ch][order]
@@ -187,16 +180,19 @@ def _component_colours(
     if sel.any():
         lab_t = labels[sel]
         order = np.lexsort((grey[sel], lab_t))
-        lab_sorted = lab_t[order]
-        values = rgb[sel][order].astype(np.float64)
-        starts = _group_starts(lab_sorted, n)
         counts = np.bincount(lab_t, minlength=n)
+        starts = np.cumsum(counts) - counts
         half = np.maximum(1, (counts + 1) // 2)
-        csum = np.vstack([np.zeros((1, 3)), np.cumsum(values, axis=0)])
-        has = counts > 0
-        idx = np.flatnonzero(has)
-        totals = csum[starts[idx] + half[idx]] - csum[starts[idx]]
-        colours[idx] = (totals / half[idx, None]).astype(np.float32)
+        idx = np.flatnonzero(counts)
+        ends = starts[idx] + half[idx]
+        # Reuse one prefix-sum array across channels. Even a whole page of
+        # white uint8 samples sums exactly in int64.
+        prefix = np.empty(lab_t.size + 1, dtype=np.int64)
+        prefix[0] = 0
+        for ch in range(3):
+            np.cumsum(rgb[sel, ch][order], dtype=np.int64, out=prefix[1:])
+            totals = prefix[ends] - prefix[starts[idx]]
+            colours[idx, ch] = totals / half[idx]
     return colours, use_interior
 
 
@@ -316,17 +312,20 @@ def _assign_mixed(
     # colour, counted only for the (at most _MAX_INKS_PER_COMPONENT) groups
     # that hold the most of them. A logo of many colours is not explained.
     ok = int_sel & near_ok
-    pairs, counts = np.unique(
-        np.column_stack([lab_sel[ok], nearest[ok]]), axis=0, return_counts=True
-    )
+    # Component and group both index the pixels of this bounded raster.
+    # Packing the pair preserves their sort order with one int64 per pixel.
+    group_count = centres.shape[0]
+    pairs = lab_sel[ok] * group_count + nearest[ok]
+    distinct, counts = np.unique(pairs, return_counts=True)
     explained = np.zeros(n, dtype=np.int64)
     if counts.size:
-        order = np.lexsort((-counts, pairs[:, 0]))
-        pairs, counts = pairs[order], counts[order]
-        first = np.concatenate(([0], np.flatnonzero(np.diff(pairs[:, 0])) + 1))
+        components = distinct // group_count
+        order = np.lexsort((-counts, components))
+        components, counts = components[order], counts[order]
+        first = np.concatenate(([0], np.flatnonzero(np.diff(components)) + 1))
         rank = np.arange(counts.size) - np.repeat(first, np.diff(np.append(first, counts.size)))
         top = rank < _MAX_INKS_PER_COMPONENT
-        explained = np.bincount(pairs[top, 0], weights=counts[top], minlength=n).astype(np.int64)
+        explained = np.bincount(components[top], weights=counts[top], minlength=n).astype(np.int64)
     two_inks = explained >= _MIN_EXPLAINED_SHARE * np.maximum(int_count, 1)
     pixel_group[idx] = np.where(two_inks[lab_sel], nearest, -1)
 
@@ -449,9 +448,17 @@ def _mixed_bins(
             np.zeros((0, 3), dtype=np.float64),
             np.zeros(0, dtype=np.int64),
         )
-    keys = np.floor(lab_px[sel] / (GROUP_TOLERANCE / 3.0)).astype(np.int64)
-    rows = np.column_stack([labels[sel], keys])
-    _, inverse, counts = np.unique(rows, axis=0, return_inverse=True, return_counts=True)
+    # Encode (component, L bin, a bin, b bin) as one integer per pixel.
+    # Increasing each coordinate increases the key in the same lexical
+    # order. A component label fits in int32, and each Lab axis has fewer
+    # than 256 bins, so the combined key fits comfortably in int64.
+    keys = labels[sel]
+    for ch in range(3):
+        bins = np.floor(lab_px[sel, ch] / (GROUP_TOLERANCE / 3.0)).astype(np.int64)
+        bins -= bins.min()
+        keys *= int(bins.max()) + 1
+        keys += bins
+    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     inverse = inverse.reshape(-1)
     m = counts.size
     lab = (
@@ -487,13 +494,13 @@ def split_ink(raster: Image.Image, mask: Image.Image, *, dpi: float) -> InkSplit
     scale = dpi / _REFERENCE_DPI
     radius = max(1, round(scale))
     eroded = cv2.erode(mask_arr.astype(np.uint8), np.ones((2 * radius + 1,) * 2, np.uint8)) > 0
-    ys, xs = np.nonzero(mask_arr)
+    positions = np.flatnonzero(mask_arr)
     del mask_arr
-    labels = label_img[ys, xs].astype(np.int64)
+    labels = label_img.ravel()[positions].astype(np.int64)
     del label_img
-    rgb = np.asarray(raster.convert("RGB"), dtype=np.uint8)[ys, xs]
+    rgb = np.asarray(raster.convert("RGB"), dtype=np.uint8).reshape(-1, 3)[positions]
     grey = (rgb.astype(np.uint16) @ np.array([77, 150, 29], dtype=np.uint16) >> 8).astype(np.uint8)
-    interior = eroded[ys, xs]
+    interior = eroded.ravel()[positions]
     del eroded
 
     min_interior = max(2, round(_MIN_INTERIOR_PX_300 * scale * scale))
@@ -530,8 +537,7 @@ def split_ink(raster: Image.Image, mask: Image.Image, *, dpi: float) -> InkSplit
     if n_groups == 0:
         return _build_split(
             shape,
-            ys,
-            xs,
+            positions,
             np.full(labels.size, -1, dtype=np.int64),
             np.zeros(1, dtype=bool),
             np.zeros((1, 3)),
@@ -550,7 +556,7 @@ def split_ink(raster: Image.Image, mask: Image.Image, *, dpi: float) -> InkSplit
     _join_small_chromatic(pixel_group, final_pixels, keep, centres)
     g_colour = _weighted_mean(entry_group, entry_rgb, entry_w, n_groups)
 
-    split = _build_split(shape, ys, xs, pixel_group, keep, g_colour, too_many=too_many)
+    split = _build_split(shape, positions, pixel_group, keep, g_colour, too_many=too_many)
     split.left_out.update(_left_out(pixel_group, keep, centres))
     return split
 
@@ -575,8 +581,7 @@ def _left_out(
 
 def _build_split(
     shape: tuple[int, ...],
-    ys: npt.NDArray[np.intp],
-    xs: npt.NDArray[np.intp],
+    positions: npt.NDArray[np.intp],
     pixel_group: npt.NDArray[np.int64],
     keep: npt.NDArray[np.bool_],
     g_colour: npt.NDArray[np.float64],
@@ -587,13 +592,13 @@ def _build_split(
     in_group = pixel_group >= 0
     to_background = np.zeros(shape, dtype=bool)
     gone = ~in_group | ~keep[np.maximum(pixel_group, 0)]
-    to_background[ys[gone], xs[gone]] = True
+    to_background.ravel()[positions[gone]] = True
 
     layers: list[InkLayer] = []
     for g in np.flatnonzero(keep):
         sel = pixel_group == g
         layer_mask = np.zeros(shape, dtype=bool)
-        layer_mask[ys[sel], xs[sel]] = True
+        layer_mask.ravel()[positions[sel]] = True
         r, gg, b = (int(v) for v in np.clip(np.rint(g_colour[g]), 0, 255))
         layers.append(InkLayer(mask=layer_mask, color=(r, gg, b), pixels=int(sel.sum())))
     # Paint lighter inks first and darker inks last: where two inks touch,
