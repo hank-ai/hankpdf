@@ -6,7 +6,8 @@ version: 2
 # real advisory lands. Bump an interval back to "weekly" only if a specific
 # ecosystem needs to move faster.
 updates:
-  - package-ecosystem: "pip"
+  # Update pyproject.toml and uv.lock together.
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "monthly"

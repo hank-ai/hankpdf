@@ -21,8 +21,9 @@ def rasterize_page(
     pdf_bytes: bytes,
     *,
     page_index: int,
-    dpi: int,
+    dpi: float,
     password: str | None = None,
+    draw_annotations: bool = True,
 ) -> Image.Image:
     """Render a single page of ``pdf_bytes`` at ``dpi`` into a PIL RGB image.
 
@@ -33,8 +34,15 @@ def rasterize_page(
     page_index:
         0-based page index. ``IndexError`` if out of range.
     dpi:
-        Target rasterization DPI. Output dimensions are
-        ``(width_points/72, height_points/72) * dpi``.
+        Target rasterization DPI. It may be fractional: a page rendered at
+        the native resolution of its image often is. Output dimensions are
+        ``round(width_points * dpi / 72)`` by ``round(height_points * dpi / 72)``.
+    draw_annotations:
+        True (the default) draws the annotation appearance streams. It does
+        NOT draw a form field (``/Widget``): pdfium draws form fields only in
+        a form environment (``init_forms``), and this render has none.
+        False draws the page content only: the compress path uses it for
+        every rebuilt page, whose annotations stay annotations.
 
     Returns
     -------
@@ -54,7 +62,8 @@ def rasterize_page(
         target_w = round(width_pt * dpi / _POINTS_PER_INCH)
         target_h = round(height_pt * dpi / _POINTS_PER_INCH)
         scale = dpi / _POINTS_PER_INCH
-        bitmap = page.render(scale=scale)
+        # may_draw_forms has no effect without init_forms (see above).
+        bitmap = page.render(scale=scale, draw_annots=draw_annotations, may_draw_forms=False)
         # convert() copies the pixels, so the image does not depend on the
         # bitmap after the document closes.
         pil: Image.Image = bitmap.to_pil().convert("RGB")

@@ -29,11 +29,10 @@ Public surface
 Design notes
 ------------
 
-* Subprocess invocation uses :class:`subprocess.Popen` (not
-  :func:`subprocess.run`) so we can cap stdout reads at 16 KiB:
-  prevents a misbehaving binary that prints unbounded output from
-  blowing memory during the probe. A 5-second wall-clock timeout per
-  tool is enforced via :meth:`Popen.communicate`.
+* Each ``--version`` probe runs through :func:`hankpdf._child.run_child`
+  with ``max_output_bytes=16 KiB``: at most 16 KiB of each output is read
+  (a program that writes more is killed), the timeout is 5 s, and on any
+  exit of the wait the whole process group is killed.
 
 * The OpenJPEG probe is in-process: it asks Pillow to encode a tiny
   RGB tile to JPEG2000. This avoids shelling out to a separate binary
@@ -50,19 +49,20 @@ Design notes
 
 from __future__ import annotations
 
-import contextlib
 import io
 import logging
 import os
 import platform
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Final
 
+from hankpdf import _binaries
+from hankpdf._child import run_child
+from hankpdf._scratch import scratch_dir
 from hankpdf.exceptions import EnvironmentError as _EnvError
 
 if TYPE_CHECKING:
@@ -120,6 +120,20 @@ class EnvironmentReport:
     pdfium_revision: str | None
     pillow_max_image_pixels: int
     failures: tuple[EnvFailure, ...] = field(default_factory=tuple)
+    mozjpeg: str | None = None
+    """Version banner of the optional mozjpeg ``cjpeg``; None when it is not installed.
+
+    mozjpeg is optional: without it the JPEG layers use Pillow. Its absence
+    is not a failure.
+    """
+    mozjpeg_path: str | None = None
+    mozjpeg_probed: bool = False
+    """True when this report looked for mozjpeg (``probe_mozjpeg=True``).
+
+    False means that the report did not look: ``mozjpeg`` and
+    ``mozjpeg_path`` are None because nothing was asked, not because
+    mozjpeg is absent. A run with ``jpeg_encoder="pillow"`` never looks.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -206,40 +220,61 @@ def _meets_floor(found: str, floor: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _run_version(binary: str, tool: str, workdir: str) -> tuple[bytes, bytes] | None:
+    """Run ``<binary> --version`` in ``workdir``. Return (stdout, stderr), or None on a failure.
+
+    Through :func:`hankpdf._child.run_child`: the program leads its own
+    process group, at most 16 KiB of each output is read (a program that
+    writes more is killed), and on a timeout or any other exit of the wait
+    (KeyboardInterrupt included) the whole group is killed and the pipes
+    are closed. KeyboardInterrupt and SystemExit go on after the kill.
+    """
+    try:
+        done = run_child(
+            [binary, "--version"],
+            cwd=workdir,
+            timeout=_PROBE_TIMEOUT_SECONDS,
+            env=_binaries.child_env(),
+            max_output_bytes=_PROBE_STDOUT_CAP_BYTES,
+        )
+    except subprocess.TimeoutExpired:
+        _log.debug("env probe: %s --version timed out", tool)
+        return None
+    except (OSError, ValueError):
+        _log.debug("env probe: failed to run %s", tool, exc_info=True)
+        return None
+    return done.stdout, done.stderr
+
+
 def _probe(
     tool: str,
     parser: Callable[[str], str | None],
 ) -> tuple[str | None, str | None]:
     """Invoke ``<tool> --version`` and parse the first version token.
 
+    The program is found with :func:`hankpdf._binaries.find_binary` and
+    run by its absolute path: the version probe runs the same file that
+    the pipeline runs, never a file in the current directory.
+
     Returns ``(version, error_reason)`` where exactly one is non-None
     on success/failure. ``error_reason`` is one of ``"missing"``,
     ``"probe-failed"``, ``"unparseable"``.
     """
-    if shutil.which(tool) is None:
+    binary = _binaries.find_binary(tool)
+    if binary is None:
         return (None, "missing")
 
+    # The probe runs in a new scratch directory of ours, never in the user's
+    # current directory (a folder of untrusted files).
     try:
-        proc = subprocess.Popen(  # noqa: S603 - tool name is from a fixed allowlist
-            [tool, "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except (OSError, ValueError):
-        _log.debug("env probe: failed to spawn %s", tool, exc_info=True)
+        with scratch_dir() as workdir:
+            output = _run_version(binary, tool, workdir)
+    except OSError:
+        _log.debug("env probe: no scratch directory for %s", tool, exc_info=True)
         return (None, "probe-failed")
-
-    try:
-        stdout_b, stderr_b = proc.communicate(timeout=_PROBE_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        _log.debug("env probe: %s --version timed out", tool)
-        with contextlib.suppress(Exception):
-            proc.kill()
-            proc.wait(timeout=1.0)
+    if output is None:
         return (None, "probe-failed")
-    except Exception:  # noqa: BLE001 - probe must never raise to caller
-        _log.debug("env probe: %s communicate failed", tool, exc_info=True)
-        return (None, "probe-failed")
+    stdout_b, stderr_b = output
 
     # Bound the buffers we feed into the parser. Some tools (rare, but
     # seen in the wild - e.g. broken jbig2 builds that dump a banner
@@ -367,14 +402,10 @@ def _install_hint_tesseract() -> str:
 
 
 def _install_hint_qpdf() -> str:
-    if _is_macos():
-        return "Install with: brew install qpdf"
-    if _is_linux():
-        return (
-            "Install qpdf >= 11.6.3 from https://github.com/qpdf/qpdf/releases "
-            "(system packages may be outdated)"
-        )
-    return "Install qpdf >= 11.6.3 from https://github.com/qpdf/qpdf/releases"
+    return (
+        "Upgrade pikepdf (pip install --upgrade pikepdf): its wheel carries libqpdf. "
+        "A pikepdf built from source needs a system libqpdf >= 11.6.3"
+    )
 
 
 def _install_hint_jbig2enc() -> str:
@@ -430,9 +461,28 @@ def _check_tesseract(failures: list[EnvFailure]) -> str | None:
     return ver
 
 
+def _libqpdf_version() -> str | None:
+    """Return the version of the libqpdf that pikepdf loaded, or None."""
+    try:
+        import pikepdf  # noqa: PLC0415 - probe-time import
+    except ImportError:
+        return None
+    version = getattr(pikepdf, "__libqpdf_version__", None)
+    return None if version is None else str(version)
+
+
 def _check_qpdf(failures: list[EnvFailure]) -> str | None:
-    ver, err = _probe("qpdf", parse_qpdf_version)
-    if err == "missing":
+    """Check the libqpdf that parses the input (through pikepdf) against QPDF_FLOOR.
+
+    The engine never runs the ``qpdf`` program: every parse and save of a
+    PDF goes through pikepdf, which carries its own libqpdf (the wheel
+    bundles one; a source build links the system library). Before
+    2026-11-12 this check read ``qpdf --version`` of the program on PATH:
+    a pikepdf on an old libqpdf passed when a newer program was on PATH,
+    and a host with no program was refused although pikepdf worked.
+    """
+    ver = _libqpdf_version()
+    if ver is None:
         failures.append(
             EnvFailure(
                 component="qpdf",
@@ -441,16 +491,7 @@ def _check_qpdf(failures: list[EnvFailure]) -> str | None:
                 install_hint=_install_hint_qpdf(),
             )
         )
-    elif err is not None:
-        failures.append(
-            EnvFailure(
-                component="qpdf",
-                reason=err,
-                required=QPDF_FLOOR,
-                install_hint=_install_hint_qpdf(),
-            )
-        )
-    elif ver is not None and not _meets_floor(ver, QPDF_FLOOR):
+    elif not _meets_floor(ver, QPDF_FLOOR):
         failures.append(
             EnvFailure(
                 component="qpdf",
@@ -484,8 +525,34 @@ def _check_jbig2(failures: list[EnvFailure]) -> str | None:
     return ver
 
 
+def _openjpeg_version() -> str | None:
+    """Return the OpenJPEG version that Pillow reports, or None."""
+    try:
+        from PIL import features  # noqa: PLC0415 - probe-time import
+
+        version = features.version("jpg_2000")
+    except Exception:  # noqa: BLE001 - the probe must never raise
+        return None
+    return None if version is None else str(version)
+
+
 def _check_openjpeg(failures: list[EnvFailure]) -> str | None:
+    """Check that Pillow can encode JPEG 2000, and that its OpenJPEG is at the floor."""
     ver, err = _probe_openjpeg()
+    found = _openjpeg_version()
+    if err is None and found is not None and not _meets_floor(found, OPENJPEG_FLOOR):
+        failures.append(
+            EnvFailure(
+                component="openjpeg",
+                reason="below-floor",
+                found=found,
+                required=OPENJPEG_FLOOR,
+                install_hint=_install_hint_openjpeg(),
+            )
+        )
+        return found
+    if err is None and found is not None:
+        return found
     if err is not None:
         failures.append(
             EnvFailure(
@@ -499,8 +566,14 @@ def _check_openjpeg(failures: list[EnvFailure]) -> str | None:
 
 
 @cache
-def get_environment_report() -> EnvironmentReport:
-    """Probe the environment once per process. Cached.
+def get_environment_report(*, probe_mozjpeg: bool = False) -> EnvironmentReport:
+    """Probe the environment once per process. Cached (one entry for each argument).
+
+    The optional mozjpeg ``cjpeg`` is looked for and run (``-version``)
+    only with ``probe_mozjpeg=True``: ``hankpdf --doctor`` and a run with
+    ``jpeg_encoder="auto"`` ask for it. ``jpeg_encoder="pillow"`` promises
+    that nothing named ``cjpeg`` is looked for or run, so its report keeps
+    ``mozjpeg_probed=False``.
 
     Setting ``HANKPDF_SKIP_ENV_CHECK=1`` short-circuits to an empty
     report - used by tests that intentionally run with stub binaries.
@@ -523,6 +596,13 @@ def get_environment_report() -> EnvironmentReport:
     qpdf_ver = _check_qpdf(failures)
     jbig2_ver = _check_jbig2(failures)
     openjpeg_ver = _check_openjpeg(failures)
+    moz_ver: str | None = None
+    moz_path: str | None = None
+    if probe_mozjpeg:
+        from hankpdf.engine.codecs import mozjpeg as _mozjpeg  # noqa: PLC0415 - optional encoder
+
+        moz_ver = _mozjpeg.mozjpeg_version()
+        moz_path = _mozjpeg.resolve_mozjpeg_bin()
 
     return EnvironmentReport(
         python_version=platform.python_version(),
@@ -534,6 +614,9 @@ def get_environment_report() -> EnvironmentReport:
         pdfium_revision=_pdfium_rev(),
         pillow_max_image_pixels=_pillow_max(),
         failures=tuple(failures),
+        mozjpeg=moz_ver,
+        mozjpeg_path=moz_path,
+        mozjpeg_probed=probe_mozjpeg,
     )
 
 
@@ -570,13 +653,15 @@ def format_failure_message(failures: tuple[EnvFailure, ...]) -> str:
     return "\n".join(lines)
 
 
-def assert_environment_ready() -> EnvironmentReport:
+def assert_environment_ready(*, probe_mozjpeg: bool = False) -> EnvironmentReport:
     """Raise :class:`EnvironmentError` if any blocking floor is violated.
 
     Returns the :class:`EnvironmentReport` on success so callers can
-    log structured fields.
+    log structured fields. ``probe_mozjpeg`` goes to
+    :func:`get_environment_report`: pass True only for a run with
+    ``jpeg_encoder="auto"``.
     """
-    report = get_environment_report()
+    report = get_environment_report(probe_mozjpeg=probe_mozjpeg)
     blocking = tuple(f for f in report.failures if _is_blocking_failure(f))
     if blocking:
         msg = format_failure_message(blocking)

@@ -43,7 +43,11 @@ def _resolve_version() -> str:
 
 
 __version__: str = _resolve_version()
-__engine_version__: str = "0.0.0"
+# Advance this when the same input and options give byte-different output
+# (docs/SPEC.md section 11). 0.1.0: the 2026-11 engine stack (in-place
+# path, region-aware routing, ink colours, background profile, encoders,
+# structural save).
+__engine_version__: str = "0.1.0"
 
 
 @lru_cache(maxsize=1)

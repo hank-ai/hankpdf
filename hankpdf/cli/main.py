@@ -7,12 +7,26 @@ schema.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
+import datetime
+import hashlib
+import io
 import json
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
+import time
+import traceback
+import typing
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
+
+import pikepdf
 
 from hankpdf import (
     CertifiedSignatureError,
@@ -27,22 +41,35 @@ from hankpdf import (
     MaliciousPDFError,
     MemoryCapExceededError,
     OcrTimeoutError,
+    OptionConflictError,
     OversizeError,
     PerPageTimeoutError,
     PolicyDecision,
     SignedPDFError,
     TotalTimeoutError,
+    _compute_worker_mem_cap,
     _enforce_input_policy,
     compress,
     triage,
 )
+from hankpdf.cli.warning_codes import CliErrorCode
 from hankpdf.cli.warning_codes import emit as _warn
 from hankpdf.cli.warning_codes import emit_error as _warn_error
 from hankpdf.cli.warning_codes import emit_refusal as _refuse
 from hankpdf.cli.warning_codes import line_prefix as _line_prefix
-from hankpdf.engine.chunking import split_pdf_by_size
+from hankpdf.engine._save import save_pdf
+from hankpdf.engine.chunking import (
+    Chunk,
+    chunk_structure_removals,
+    chunk_warnings,
+    cross_chunk_removals,
+    iter_chunks,
+)
 from hankpdf.engine.image_export import _MAX_IMAGE_DPI_LIB, iter_pages_as_images
-from hankpdf.utils.atomic import _atomic_write_bytes
+from hankpdf.engine.subset_resources import Prover
+from hankpdf.sandbox.prover import subset_prover
+from hankpdf.utils.atomic import PARTIAL_SUFFIX, _atomic_write_bytes, _fsync_dir
+from hankpdf.utils.log import redact_filename
 from hankpdf.utils.text import format_page_list_short
 
 
@@ -138,7 +165,8 @@ def _max_workers_value(raw: str) -> int:
     """argparse type for --max-workers. Reject negative or absurd values.
 
     0 = auto (cpu_count - 1, clamped ≥ 1) per CompressOptions.max_workers.
-    1 = serial. 2..256 = explicit worker count.
+    1 = one worker process (the pages go to it one after the other).
+    2..256 = at most that many worker processes.
 
     Reviewer B: negatives used to pass argparse and get silently coerced
     inside ``_resolve_worker_count``. Fail fast at parse time so the error
@@ -151,7 +179,7 @@ def _max_workers_value(raw: str) -> int:
         raise argparse.ArgumentTypeError(msg) from e
     if n < 0:
         msg = (
-            f"--max-workers must be >= 0 (got {n}); 0=auto, 1=serial, "
+            f"--max-workers must be >= 0 (got {n}); 0=auto, 1=one worker process, "
             f"2..{_MAX_WORKER_COUNT}=explicit"
         )
         raise argparse.ArgumentTypeError(msg)
@@ -163,6 +191,32 @@ def _max_workers_value(raw: str) -> int:
         )
         raise argparse.ArgumentTypeError(msg)
     return n
+
+
+def _inplace_dpi(raw: str) -> int:
+    """argparse type for --inplace-target-dpi: an int from 50 to 600."""
+    try:
+        n = int(raw)
+    except ValueError as e:
+        msg = f"--inplace-target-dpi: invalid int: {raw!r}"
+        raise argparse.ArgumentTypeError(msg) from e
+    if not 50 <= n <= 600:  # noqa: PLR2004 - the CompressOptions range
+        msg = f"--inplace-target-dpi must be from 50 to 600 (got {n})"
+        raise argparse.ArgumentTypeError(msg)
+    return n
+
+
+def _inplace_floor(raw: str) -> float:
+    """argparse type for --inplace-ssim-floor: above 0.5 and at most 1.0."""
+    try:
+        x = float(raw)
+    except ValueError as e:
+        msg = f"--inplace-ssim-floor: invalid number: {raw!r}"
+        raise argparse.ArgumentTypeError(msg) from e
+    if not 0.5 < x <= 1.0:  # noqa: PLR2004 - the CompressOptions range
+        msg = f"--inplace-ssim-floor must be above 0.5 and at most 1.0 (got {x})"
+        raise argparse.ArgumentTypeError(msg)
+    return x
 
 
 def _positive_dpi(raw: str) -> int:
@@ -203,11 +257,105 @@ EXIT_VERIFIER_FAIL = 20
 EXIT_ENGINE_ERROR = 30
 EXIT_USAGE = 40
 
+# What a valid value of an option is, by the type function of the option.
+# A usage error names this text, never the value that the user typed.
+_VALUE_RULES: dict[object, str] = {
+    _positive_float: "a number above 0",
+    _positive_mb_value: "a number of megabytes above 0 that is at least 1 byte",
+    _positive_int: "a whole number of 1 or more",
+    _max_workers_value: f"a whole number from 0 to {_MAX_WORKER_COUNT}",
+    _inplace_dpi: "a whole number from 50 to 600",
+    _inplace_floor: "a number above 0.5 and at most 1.0",
+    _positive_dpi: f"a whole number from 1 to {_MAX_IMAGE_DPI}",
+    int: "a whole number",
+    float: "a number",
+}
 
-def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+# The fixed opening words of the argparse messages (Python 3.12), by fault.
+# They select a text of the CLI; no part of the argparse message is printed.
+_ARGPARSE_FAULTS: tuple[tuple[str, str], ...] = (
+    ("expected ", "expects a value"),
+    ("invalid choice", "is not one of the choices"),
+    ("ignored explicit argument", "takes no value"),
+    ("not allowed with argument", "is not allowed with another option of its group"),
+)
+
+
+def _option_name(action: argparse.Action) -> str:
+    """Return the name of ``action`` that the CLI defines (its option strings, or its metavar)."""
+    if action.option_strings:
+        return "/".join(action.option_strings)
+    return str(action.metavar or action.dest)
+
+
+class _Parser(argparse.ArgumentParser):
+    """The argument parser of the CLI: its error line comes from the parser state only.
+
+    THREAT_MODEL section 5: no stderr line holds a file or directory name in
+    clear, and a file name of a medical record often holds a patient name.
+    argparse prints the refused value as it was typed ("unrecognized
+    arguments: /scans/doe_john.pdf"). This parser never prints a string of
+    the command line, not even redacted: one ``[E-USAGE]`` line names only
+    strings that the CLI owns (the name of the option, the kind of fault,
+    the choices, the rule of a valid value, the count of unknown arguments),
+    after the usage text. The exit code is 40 (EXIT_USAGE), as for every
+    other usage error (SPEC section 2.2).
+    """
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        # ArgumentError reaches parse_args, which builds the line from the action.
+        kwargs["exit_on_error"] = False
+        super().__init__(*args, **kwargs)
+
+    def parse_args(  # type: ignore[override]
+        self, args: list[str] | None = None, namespace: argparse.Namespace | None = None
+    ) -> argparse.Namespace:
+        try:
+            parsed, extras = self.parse_known_args(args, namespace)
+        except argparse.ArgumentError as err:
+            self._fail(self._describe(err))
+        if extras:
+            self._fail(
+                f"{len(extras)} argument(s) that the CLI does not know (not shown); "
+                "give one INPUT and the options of hankpdf --help"
+            )
+        return parsed
+
+    def error(self, message: str) -> typing.NoReturn:
+        """argparse calls this itself for a few faults; the message is not printed."""
+        if message.startswith("ambiguous option"):
+            self._fail("an abbreviated option matches more than one option")
+        if message.startswith("the following arguments are required"):
+            self._fail("a required argument is missing")
+        self._fail("the command line is not valid; see hankpdf --help")
+
+    def _describe(self, err: argparse.ArgumentError) -> str:
+        """Return the text of an ArgumentError, built from its action."""
+        action = next(
+            (a for a in self._actions if err.argument_name in {_option_name(a), a.dest}),
+            None,
+        )
+        if action is None:
+            return "the command line is not valid; see hankpdf --help"
+        name = _option_name(action)
+        for opening, fault in _ARGPARSE_FAULTS:
+            if err.message.startswith(opening):
+                if fault == "is not one of the choices" and action.choices is not None:
+                    choices = ", ".join(str(c) for c in action.choices)
+                    return f"argument {name}: is not one of the choices: {choices}"
+                return f"argument {name}: {fault}"
+        rule = _VALUE_RULES.get(action.type, "a value that hankpdf --help describes")
+        return f"argument {name}: the value is not valid (not shown); it must be {rule}"
+
+    def _fail(self, text: str) -> typing.NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, _warn_error("E-USAGE", text) + "\n")
+
+
+def _parser() -> _Parser:
+    p = _Parser(
         prog="hankpdf",
-        description="HankPDF — compress scanned PDFs locally. No network, no telemetry.",
+        description="HankPDF: compress scanned PDFs locally. No network, no telemetry.",
     )
     p.add_argument("input", nargs="?", type=Path, help='Input PDF path; "-" for stdin')
     p.add_argument(
@@ -220,11 +368,85 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--doctor", action="store_true", help="Print environment report and exit")
 
     # Engine knobs
-    p.add_argument("--mode", choices=["fast", "standard", "safe"], default="standard")
-    p.add_argument("--target-bg-dpi", type=int, default=150)
-    p.add_argument("--target-color-quality", type=int, default=55)
-    p.add_argument("--legal-mode", action="store_true", help="Force CCITT G4 (BSI/NARA profile)")
-    p.add_argument("--target-pdfa", action="store_true", help="Target PDF/A-2u output")
+    p.add_argument(
+        "--mode",
+        choices=["fast", "standard", "safe"],
+        default="standard",
+        help=(
+            "Compression mode. Default: standard. fast renders at 200 DPI; standard "
+            "and safe render at 300 DPI. safe keeps a 150 DPI 4:4:4 background and "
+            "stricter quality floors. See SPEC.md section 1.3 for the mode table."
+        ),
+    )
+    p.add_argument(
+        "--target-bg-dpi",
+        type=int,
+        default=None,
+        help=(
+            "Background layer DPI. Default: the mode default, 100 in standard "
+            "and fast modes, 150 in safe mode. An explicit value wins in every mode."
+        ),
+    )
+    p.add_argument(
+        "--inplace-target-dpi",
+        type=_inplace_dpi,
+        default=None,
+        help=(
+            "In-place image path: the resolution that a downsampled image gets, "
+            "50 to 600. An image is downsampled when it is placed above 1.5 x "
+            "this. Default: the mode default, 200 in every mode. An explicit "
+            "value wins in every mode."
+        ),
+    )
+    p.add_argument(
+        "--inplace-ssim-floor",
+        type=_inplace_floor,
+        default=None,
+        help=(
+            "In-place image path: the per-image quality floor, the greyscale "
+            "mean SSIM of a re-encoded image against its source at the size of "
+            "the result, above 0.5 and at most 1.0 (the tile and colour floors "
+            "stay at the mode's). Default: the mode default, "
+            "0.975 in fast, 0.985 in standard, 0.99 in safe mode. An explicit "
+            "value wins in every mode."
+        ),
+    )
+    p.add_argument(
+        "--photo-target-dpi",
+        type=_positive_int,
+        default=200,
+        help=(
+            "Resolution of the one image of a photo-only page and of each picture "
+            "crop. The engine uses the lower of this value and the page render "
+            "DPI. Default: 200."
+        ),
+    )
+    p.add_argument(
+        "--target-color-quality",
+        type=int,
+        default=55,
+        help=(
+            "JPEG quality (Pillow scale, 0-100) of the background layer, the "
+            "picture crops and the photo-only page image. JPEG 2000 matches the "
+            "PSNR of this quality. Default: 55."
+        ),
+    )
+    p.add_argument(
+        "--legal-mode",
+        action="store_true",
+        help=(
+            "CCITT G4 archival profile (BSI/NARA). Not built: the run stops with "
+            "an error (exit 40) and writes no output."
+        ),
+    )
+    p.add_argument(
+        "--target-pdfa",
+        action="store_true",
+        help=(
+            "PDF/A-2u output. Not built: the run stops with an error (exit 40) and "
+            "writes no output, so no file claims to be PDF/A when it is not."
+        ),
+    )
     p.add_argument(
         "--force-monochrome",
         action="store_true",
@@ -239,17 +461,31 @@ def _parser() -> argparse.ArgumentParser:
         choices=["jpeg", "jpeg2000"],
         default="jpeg",
         help=(
-            "Background codec. Default: jpeg. jpeg2000 is ~10-20%% smaller on "
-            "paper textures but adds ~1-2 s/page (demoted to jpeg in fast mode)."
+            "Background codec. Default: jpeg. jpeg2000 codes each layer at the PSNR "
+            "of the JPEG and keeps it only when it is smaller; it adds about 1 to 5 s "
+            "per megapixel of layer. fast mode always uses jpeg."
+        ),
+    )
+    p.add_argument(
+        "--jpeg-encoder",
+        choices=["auto", "pillow"],
+        default="auto",
+        help=(
+            "JPEG encoder for the image layers. auto (default): use mozjpeg when "
+            "it is installed and it is smaller at the same quality, else Pillow. "
+            "pillow: use Pillow only, so the same input, version and options give "
+            "the same bytes on every machine."
         ),
     )
     p.add_argument(
         "--bg-chroma",
         choices=["4:4:4", "4:2:2", "4:2:0"],
-        default="4:4:4",
+        default=None,
         help=(
             "Chroma subsampling for bg JPEG. 4:4:4 preserves colored text; "
-            "4:2:0 is smaller but smears color on thin strokes. Default: 4:4:4."
+            "4:2:0 is smaller but smears color on thin strokes. Default: the "
+            "mode default, 4:2:0 in standard and fast modes, 4:4:4 in safe "
+            "mode. An explicit value wins in every mode."
         ),
     )
 
@@ -259,11 +495,41 @@ def _parser() -> argparse.ArgumentParser:
     #        is missing or fails the quality heuristic.
     # --strip-text-layer: explicitly drop any text layer (size-only workflow).
     # --re-ocr: force Tesseract even when the input has a usable text layer.
-    p.add_argument("--ocr", dest="ocr", action="store_true", default=False)
-    p.add_argument("--no-ocr", dest="ocr", action="store_false")
-    p.add_argument("--ocr-language", default="eng")
-    p.add_argument("--strip-text-layer", action="store_true", default=False)
-    p.add_argument("--re-ocr", action="store_true", default=False)
+    p.add_argument(
+        "--ocr",
+        dest="ocr",
+        action="store_true",
+        default=False,
+        help=(
+            "Make the output searchable: run Tesseract on a page that has no text "
+            "layer or a poor one. A good existing text layer stays. Default: off."
+        ),
+    )
+    p.add_argument(
+        "--no-ocr",
+        dest="ocr",
+        action="store_false",
+        help="Do not add an OCR text layer (the default). An existing text layer stays.",
+    )
+    p.add_argument(
+        "--ocr-language",
+        default="eng",
+        help='Tesseract language code or codes, for example "eng+spa". Default: eng.',
+    )
+    p.add_argument(
+        "--strip-text-layer",
+        action="store_true",
+        default=False,
+        help=("Remove every text layer: the output is not searchable. Every page is rebuilt."),
+    )
+    p.add_argument(
+        "--re-ocr",
+        action="store_true",
+        default=False,
+        help=(
+            "Ignore the existing text layer and run Tesseract on every page. Every page is rebuilt."
+        ),
+    )
     p.add_argument(
         "--per-page-min-image-fraction",
         type=float,
@@ -296,13 +562,42 @@ def _parser() -> argparse.ArgumentParser:
             "exclusive with --allow-signed-invalidation."
         ),
     )
-    p.add_argument("--allow-certified-invalidation", action="store_true")
-    p.add_argument("--allow-embedded-files", action="store_true")
+    p.add_argument(
+        "--allow-certified-invalidation",
+        action="store_true",
+        help=(
+            "When the input has a certifying signature (/Perms /DocMDP), "
+            "recompress anyway. The signature WILL become invalid."
+        ),
+    )
+    p.add_argument(
+        "--allow-embedded-files",
+        action="store_true",
+        help=(
+            "Keep the embedded files and file attachments of the input: the "
+            "/EmbeddedFiles tree, /EF, the catalog /AF and /FileAttachment "
+            "annotations. Only a file that is itself embedded is kept; a "
+            "reference to an external file is removed. The engine carries them "
+            "as inert data and never opens them. Every other active content is "
+            "still removed. Default: off "
+            "(strip code embedded-file)."
+        ),
+    )
     p.add_argument("--password-file", type=Path, help="Read password from file")
 
     # Limits + passthrough floors
-    p.add_argument("--max-pages", type=int, default=10000)
-    p.add_argument("--max-input-mb", type=float, default=250.0)
+    p.add_argument(
+        "--max-pages",
+        type=int,
+        default=10000,
+        help="Refuse an input with more pages than this (exit 12). Default: 10000.",
+    )
+    p.add_argument(
+        "--max-input-mb",
+        type=float,
+        default=250.0,
+        help="Refuse an input larger than this many MB (exit 12). Default: 250.",
+    )
     p.add_argument(
         "--min-input-mb",
         type=float,
@@ -385,8 +680,10 @@ def _parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             f"Per-page parallelism. 0 (default) = auto (cpu_count-1, min 1). "
-            f"1 = serial. 2..{_MAX_WORKER_COUNT} = exactly N workers. Each "
-            "worker gets its own single-page PDF slice, never the whole source."
+            "1 = one worker process: the pages go to it one after the other. "
+            f"2..{_MAX_WORKER_COUNT} = at most N worker processes. Every page job "
+            "runs in a worker process. Each worker gets its own single-page PDF "
+            "slice, never the whole source."
         ),
     )
     p.add_argument(
@@ -421,8 +718,23 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     # Reporting
-    p.add_argument("--report", choices=["text", "json", "jsonl", "none"], default="text")
-    p.add_argument("--quiet", action="store_true")
+    p.add_argument(
+        "--report",
+        choices=["text", "json", "jsonl", "none"],
+        default="text",
+        help=(
+            "Report format. Default: text (one line). json and jsonl write the "
+            "CompressReport as one JSON object (SPEC.md section 2.3)."
+        ),
+    )
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help=(
+            "Suppress the progress bars, the report and most warnings. Errors and "
+            "the warnings about removed data or stale files still print."
+        ),
+    )
     p.add_argument(
         "--correlation-id",
         type=str,
@@ -557,7 +869,27 @@ def _parse_pages_spec(spec: str) -> set[int]:
     return out
 
 
-def _read_password(args: argparse.Namespace) -> str | None:
+PASSWORD_ENV_VAR = "HANKPDF_PASSWORD"  # noqa: S105 - the variable name, not a secret
+
+
+def _take_env_password() -> str | None:
+    """Read HANKPDF_PASSWORD and remove it from ``os.environ``.
+
+    Security review E15: a variable left in ``os.environ`` goes to every
+    child process (tesseract, jbig2, cjpeg, qpdf, the ``--version`` probes).
+    ``main()`` calls this first, before it starts any child, and the value
+    then lives only in the CompressOptions that ``_build_options`` makes.
+    """
+    return os.environ.pop(PASSWORD_ENV_VAR, None)
+
+
+def _read_password(args: argparse.Namespace, env_password: str | None = None) -> str | None:
+    """The document password: ``--password-file`` wins, else the value that
+    :func:`_take_env_password` removed from the environment.
+
+    Raises OSError or UnicodeDecodeError for an unreadable password file;
+    ``main()`` turns that into EXIT_USAGE.
+    """
     if args.password_file is not None:
         content = args.password_file.read_text(encoding="utf-8")
         # Strip exactly one trailing newline (CR, LF, or CRLF). Don't use
@@ -568,16 +900,20 @@ def _read_password(args: argparse.Namespace) -> str | None:
         elif content.endswith(("\n", "\r")):
             content = content[:-1]
         return content or None
-    return os.environ.get("HANKPDF_PASSWORD")
+    return env_password
 
 
-def _build_options(args: argparse.Namespace) -> CompressOptions:
+def _build_options(args: argparse.Namespace, env_password: str | None = None) -> CompressOptions:
     return CompressOptions(
         mode=args.mode,
         bg_codec=args.bg_codec,
         bg_chroma_subsampling=args.bg_chroma,
+        jpeg_encoder=args.jpeg_encoder,
         target_bg_dpi=args.target_bg_dpi,
+        inplace_target_dpi=args.inplace_target_dpi,
+        inplace_ssim_floor=args.inplace_ssim_floor,
         target_color_quality=args.target_color_quality,
+        photo_target_dpi=args.photo_target_dpi,
         force_monochrome=args.force_monochrome,
         accept_drift=args.accept_drift,
         # Verifier is OFF by default (skip_verify=True). --verify opts in.
@@ -596,7 +932,7 @@ def _build_options(args: argparse.Namespace) -> CompressOptions:
         allow_certified_invalidation=args.allow_certified_invalidation,
         preserve_signatures=args.preserve_signatures,
         allow_embedded_files=args.allow_embedded_files,
-        password=_read_password(args),
+        password=_read_password(args, env_password),
         max_pages=args.max_pages,
         max_input_mb=args.max_input_mb,
         min_input_mb=args.min_input_mb,
@@ -611,17 +947,18 @@ def _doctor_report() -> str:
 
     Uses :func:`hankpdf._environment.get_environment_report` as the single
     source of truth so the boot-check failure message and ``--doctor``
-    output never drift apart. Adds PATH lookup (via :mod:`shutil`) for
-    each tool so users can see *where* the binary lives, not just what
+    output never drift apart. Adds the path of each tool (from
+    :func:`hankpdf._binaries.find_binary`, the resolver that the pipeline
+    uses) so users can see *where* the binary lives, not just what
     version we found.
     """
     import platform
-    import shutil
 
+    from hankpdf._binaries import find_binary
     from hankpdf._environment import get_environment_report
     from hankpdf._version import build_info, version_line
 
-    report = get_environment_report()
+    report = get_environment_report(probe_mozjpeg=True)
     lines = [
         version_line(),
         f"platform {platform.platform()}",
@@ -645,7 +982,7 @@ def _doctor_report() -> str:
             lines.append(f"  {key:20s} {val}")
 
     def _fmt(component: str, tool_name: str, version: str | None) -> str:
-        path = shutil.which(tool_name)
+        path = find_binary(tool_name)
         if version is None and path is None:
             return f"  {component:12s} NOT FOUND"
         if version is None:
@@ -655,12 +992,19 @@ def _doctor_report() -> str:
         return f"  {component:12s} {version}  ({path})"
 
     lines.append(_fmt("tesseract", "tesseract", report.tesseract))
-    lines.append(_fmt("qpdf", "qpdf", report.qpdf))
+    lines.append(f"  {'libqpdf':12s} {report.qpdf or 'UNAVAILABLE'}  (pikepdf)")
     lines.append(_fmt("jbig2enc", "jbig2", report.jbig2enc))
     lines.append(
         f"  {'JPEG2000':12s} "
         + (report.openjpeg_via_pillow or "UNAVAILABLE — bg_codec=jpeg2000 will fall back to JPEG")
     )
+    if report.mozjpeg is not None:
+        lines.append(f"  {'mozjpeg':12s} {report.mozjpeg}  ({report.mozjpeg_path})")
+    else:
+        lines.append(
+            f"  {'mozjpeg':12s} not found (optional; JPEG layers use Pillow. "
+            "Install with: brew install mozjpeg)"
+        )
     if report.pdfium_revision:
         lines.append(f"  {'pdfium':12s} {report.pdfium_revision}")
     lines.append(f"  {'Pillow MAX':12s} {report.pillow_max_image_pixels}")
@@ -680,6 +1024,10 @@ def _write_correlation_sidecar(
     output_path: Path,
     report: CompressReport,
     run_id: str,
+    *,
+    started_at: datetime.datetime,
+    written: list[Path],
+    split: bool,
 ) -> None:
     """Write ``{output_stem}_correlation.json`` next to the compressed output.
 
@@ -704,26 +1052,31 @@ def _write_correlation_sidecar(
                     "input_sha256": "sha256:<hex>",
                     "input_size": 12345,
                     "exit_code": 0,
-                    "output_path": "out.pdf"
+                    "output_path": "out.pdf",
+                    "output_files": ["out.pdf"]
                 }
             ]
         }
+
+    ``started_at`` is the start of ``main()``. ``output_files`` names every
+    file that the run wrote, in order (the chunks of a split run).
+    ``output_path`` is the name of ``-o`` when the run wrote ``-o`` itself,
+    and null when it wrote chunks (``-o`` is then not an output of the run).
 
     Failures to write the sidecar are swallowed — the output PDF is the
     user's primary artifact; a missing sidecar only degrades the
     on-call recovery workflow, not the correctness of the output.
     """
     import dataclasses
-    import datetime
 
-    sidecar_path = output_path.parent / f"{output_path.stem}_correlation.json"
+    sidecar_path = _sidecar_path(output_path)
     try:
         build_info_dict: dict[str, str] | None = None
         if report.build_info is not None:
             build_info_dict = dataclasses.asdict(report.build_info)
         payload = {
             "run_id": run_id,
-            "started_at": datetime.datetime.now(datetime.UTC).isoformat(),
+            "started_at": started_at.isoformat(),
             "build_info": build_info_dict,
             "entries": [
                 {
@@ -731,26 +1084,1034 @@ def _write_correlation_sidecar(
                     "input_sha256": f"sha256:{report.input_sha256}",
                     "input_size": report.input_bytes,
                     "exit_code": report.exit_code,
-                    "output_path": output_path.name,
+                    "output_path": None if split else output_path.name,
+                    "output_files": [p.name for p in written],
                 },
             ],
         }
         _atomic_write_bytes(sidecar_path, json.dumps(payload, indent=2).encode("utf-8"))
-    except OSError:
+    except OSError as exc:
         # Sidecar write failed (disk full, permissions). The main output
-        # already landed; surface a warning but don't fail the run.
+        # already landed; surface a warning but don't fail the run
+        # (SPEC section 6). _atomic_write_bytes leaves neither a truncated
+        # sidecar under the final name nor a .partial sibling.
         print(
-            f"[hankpdf] warning: could not write correlation sidecar to "
-            f"{sidecar_path}; on-call recovery via correlation_id may be harder",
+            _warn(
+                "W-SIDECAR-WRITE-FAILED",
+                f"could not write correlation sidecar to {redact_filename(sidecar_path)} "
+                f"({_os_error_cause(exc)}); on-call recovery via correlation_id may be harder",
+                input_name=None,
+            ),
             file=sys.stderr,
         )
 
 
-def _format_report(report, fmt: str) -> str:  # type: ignore[no-untyped-def]
+def _os_error_cause(exc: OSError) -> str:
+    """Describe an OSError without the path it may carry.
+
+    ``str(OSError(28, "No space left on device", "/data/doe.pdf"))`` ends in
+    the full path. The CLI names the file through ``redact_filename``, so
+    the cause keeps only the errno and the strerror.
+    """
+    if exc.strerror:
+        return f"[Errno {exc.errno}] {exc.strerror}" if exc.errno is not None else exc.strerror
+    return str(exc) or type(exc).__name__
+
+
+def _usage_error(message: str, label: str | Path | None = None) -> int:
+    """Print the one ``[E-USAGE]`` line of a usage error and return EXIT_USAGE.
+
+    ``message`` holds only text of the CLI: never a value of the command
+    line (a file name can hold a patient name), and never the text of an
+    exception about such a value.
+    """
+    print(_warn_error("E-USAGE", message, input_name=label), file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _output_write_failed(
+    exc: OSError,
+    target: Path | None,
+    input_label: str | Path | None,
+    *,
+    done: int | None = None,
+    total: int | None = None,
+    what: str = "the output file",
+) -> int:
+    """Print the one ``[E-OUTPUT-WRITE]`` line for a failed output write.
+
+    Every output write (the merged PDF, a chunk, an image page, a write to
+    standard output) reports a failure through here, so one grep finds them
+    all. ``target`` None means standard output. ``done`` adds the count of
+    files that landed before the failure on a multi-file run, and ``total``
+    the count of files of the run when it is known (the chunks stream, so
+    their count is not). Returns the exit code (EXIT_ENGINE_ERROR, as SPEC
+    section 2.2 states for an output write failure).
+    """
+    if done is None:
+        progress = ""
+    elif total is None:
+        progress = f" after {done} files"
+    else:
+        progress = f" after {done}/{total} files"
+    where = "to standard output" if target is None else redact_filename(target)
+    print(
+        _warn_error(
+            "E-OUTPUT-WRITE",
+            f"could not write {what} {where}{progress}: {_os_error_cause(exc)}",
+            input_name=input_label,
+        ),
+        file=sys.stderr,
+    )
+    return EXIT_ENGINE_ERROR
+
+
+# The typed errors of the engine: (class, code, exit code, prefix of the
+# reason, refusal). The first class that matches wins, so a subclass comes
+# before its base (CertifiedSignatureError before SignedPDFError). Every path
+# of the CLI (compress, image export, the split) maps an engine error here,
+# so an error class has one code and one exit code everywhere (SPEC 2.2).
+_ENGINE_ERRORS: tuple[tuple[type[CompressError], CliErrorCode, int, str, bool], ...] = (
+    (EncryptedPDFError, "E-INPUT-ENCRYPTED", EXIT_ENCRYPTED, "encrypted without password", True),
+    (
+        CertifiedSignatureError,
+        "E-INPUT-CERTIFIED",
+        EXIT_CERTIFIED_SIG,
+        "certifying signature",
+        True,
+    ),
+    (SignedPDFError, "E-INPUT-SIGNED", EXIT_SIGNED, "signed PDF", True),
+    (OversizeError, "E-INPUT-OVERSIZE", EXIT_OVERSIZE, "oversize", True),
+    (
+        DecompressionBombError,
+        "E-INPUT-DECOMPRESSION-BOMB",
+        EXIT_DECOMPRESSION_BOMB,
+        "decompression bomb",
+        True,
+    ),
+    (CorruptPDFError, "E-INPUT-CORRUPT", EXIT_CORRUPT, "corrupt PDF", True),
+    (MaliciousPDFError, "E-INPUT-MALICIOUS", EXIT_MALICIOUS, "malicious PDF", True),
+    (ContentDriftError, "E-VERIFIER-FAIL", EXIT_VERIFIER_FAIL, "aborted: content drift", False),
+    (
+        HostResourceError,
+        "E-HOST-RESOURCE",
+        EXIT_HOST_RESOURCE,
+        "insufficient host memory for the requested workers",
+        True,
+    ),
+    (MemoryCapExceededError, "E-MEM-CAP", EXIT_MEM_CAP, "worker memory cap exceeded", True),
+    (OcrTimeoutError, "E-OCR-TIMEOUT", EXIT_ENGINE_ERROR, "OCR subprocess timed out", False),
+    (PerPageTimeoutError, "E-TIMEOUT-PER-PAGE", EXIT_ENGINE_ERROR, "per-page timeout", False),
+    (TotalTimeoutError, "E-TIMEOUT-TOTAL", EXIT_ENGINE_ERROR, "total wall-clock timeout", False),
+)
+
+
+def _engine_error_exit(exc: CompressError, label: str | Path | None) -> int:
+    """Print the one stderr line of an engine error and return its exit code.
+
+    The table :data:`_ENGINE_ERRORS` gives the code; any other
+    ``CompressError`` is ``E-ENGINE-ERROR`` with exit 30.
+    """
+    for cls, code, exit_code, what, refusal in _ENGINE_ERRORS:
+        if isinstance(exc, cls):
+            emit_line = _refuse if refusal else _warn_error
+            print(emit_line(code, f"{what} ({exc})", input_name=label), file=sys.stderr)
+            return exit_code
+    print(_warn_error("E-ENGINE-ERROR", str(exc), input_name=label), file=sys.stderr)
+    return EXIT_ENGINE_ERROR
+
+
+def _stdout_closed() -> None:
+    """Point the stdout file descriptor at the null device after a failed write.
+
+    The data that the failed write left in the buffers of ``sys.stdout``
+    then goes to the null device when Python flushes stdout at exit, so a
+    closed pipe gives no second traceback. Best effort: a test's captured
+    stdout has no file descriptor.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        null_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null_fd, sys.stdout.fileno())
+        finally:
+            os.close(null_fd)
+
+
+def _write_stdout(data: bytes | str) -> OSError | None:
+    """Write ``data`` to standard output and flush it; return the OSError of a failure.
+
+    A reader that closes the pipe early (``| head``) gives BrokenPipeError,
+    an OSError. The caller prints one ``[E-OUTPUT-WRITE]`` line through
+    :func:`_output_write_failed` with ``target=None``.
+    """
+    try:
+        if isinstance(data, bytes):
+            sys.stdout.flush()
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        else:
+            sys.stdout.write(data)
+            sys.stdout.flush()
+    except OSError as exc:
+        _stdout_closed()
+        return exc
+    return None
+
+
+def _read_capped(stream: typing.BinaryIO, limit_bytes: int) -> bytes:
+    """Read ``stream`` up to ``limit_bytes + 1`` bytes, never more.
+
+    Every input goes through this bounded read: stdin, a regular file, and a
+    path that is not a regular file (a FIFO, ``/dev/fd/N`` of a process
+    substitution, a link to a device), whose ``stat`` size says nothing.
+    The caller refuses the input when the extra byte arrives
+    (``len(result) > limit_bytes``), so an input far above --max-input-mb
+    is never held in memory in full. The loop handles a stream that
+    returns fewer bytes than asked.
+    """
+    want = limit_bytes + 1
+    buf = bytearray()
+    while len(buf) < want:
+        chunk = stream.read(want - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf)
+
+
+def _read_stdin_capped(limit_bytes: int) -> bytes:
+    """Read stdin up to ``limit_bytes + 1`` bytes (:func:`_read_capped`)."""
+    return _read_capped(sys.stdin.buffer, limit_bytes)
+
+
+def _read_file_capped(path: Path, limit_bytes: int) -> tuple[bytes | None, int | None]:
+    """Read the input file ``path`` with the bound of :func:`_read_capped`.
+
+    Returns ``(data, None)``, or ``(None, size)`` when the input is over the
+    limit: ``size`` is the ``st_size`` of a regular file that is refused
+    before the read (the fast path), and ``-1`` when the bounded read found
+    the extra byte. The ``fstat`` is of the open descriptor, so the size is
+    the size of the file that is read. OSError reaches the caller.
+    """
+    with path.open("rb") as fh:
+        info = os.fstat(fh.fileno())
+        if stat.S_ISREG(info.st_mode) and info.st_size > limit_bytes:
+            return None, info.st_size
+        data = _read_capped(fh, limit_bytes)
+    if len(data) > limit_bytes:
+        return None, -1
+    return data, None
+
+
+def _input_read_failed(exc: OSError, input_path: Path) -> int:
+    """One stderr line for an input that cannot be read (missing, a
+    directory, no permission), with the name redacted. Used to be a
+    traceback that printed the full path. Returns EXIT_USAGE.
+    """
+    return _usage_error(
+        f"cannot read the input file {redact_filename(input_path)}: {_os_error_cause(exc)}"
+    )
+
+
+def _is_same_file(a: Path, b: Path) -> bool:
+    """True when ``a`` and ``b`` name the same file.
+
+    ``os.path.samefile`` compares the device and inode, so hard links,
+    symlinks and a case-insensitive file system all count. A path that
+    does not exist cannot be the (existing) input. If ``samefile`` fails
+    for another reason (for example a permission error on ``stat``), the
+    resolved paths are compared instead.
+    """
+    try:
+        return a.samefile(b)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return a.resolve() == b.resolve()
+
+
+def _sidecar_path(output_path: Path) -> Path:
+    return output_path.parent / f"{output_path.stem}_correlation.json"
+
+
+def _refuse_if_derived_is_input(
+    input_path: Path | None,
+    derived: list[Path],
+    *,
+    explicit: Path | None = None,
+) -> int | None:
+    """Refuse the run when a path derived from ``-o`` is the input file.
+
+    Security review E12: chunk 1 of ``-o scan.pdf`` is ``scan_001.pdf``; when
+    that was the input, the run overwrote it. ``derived`` holds every path
+    the run writes that the user did not type (chunks, image pages, an
+    extension-normalised image, the sidecar). The ``.partial`` sibling of
+    each written path is checked too, because the atomic write opens it with
+    O_TRUNC. ``explicit`` is the ``-o`` path when the run writes it: only its
+    ``.partial`` sibling is checked. An explicit ``-o`` equal to the input is
+    the user's choice, and the atomic write replaces the input only with a
+    complete output.
+
+    Returns EXIT_USAGE after one stderr line, or None when nothing clashes.
+    """
+    if input_path is None or str(input_path) == "-":
+        return None
+    candidates: list[Path] = []
+    for path in derived:
+        candidates += [path, path.with_suffix(path.suffix + PARTIAL_SUFFIX)]
+    if explicit is not None:
+        candidates.append(explicit.with_suffix(explicit.suffix + PARTIAL_SUFFIX))
+    for candidate in candidates:
+        if _is_same_file(input_path, candidate):
+            return _usage_error(
+                f"the output file {redact_filename(candidate)} that the "
+                "CLI makes from -o is the input file. The run stops and writes "
+                "nothing. Use a different -o name."
+            )
+    return None
+
+
+# The chunk numbers have at least this many digits ({base}_001{ext}).
+_CHUNK_PAD_MIN = 3
+
+
+def _chunk_pad(count: int) -> int:
+    """Return the digit count of the chunk numbers of a run that writes ``count`` chunks.
+
+    ``max(3, len(str(count)))``: 1,200 chunks are ``_0001`` to ``_1200``, so
+    the names sort in chunk order. The chunks stream, so the CLI knows
+    ``count`` only after the last chunk; see :class:`_ChunkWriter`.
+    """
+    return max(_CHUNK_PAD_MIN, len(str(count)))
+
+
+def _chunk_path(output: Path, number: int, pad: int) -> Path:
+    return output.parent / f"{output.stem}_{number:0{pad}d}{output.suffix}"
+
+
+def _possible_chunk_paths(output: Path, n_pages: int) -> list[Path]:
+    """Return every chunk path that a split of ``n_pages`` pages into two or more chunks can use.
+
+    A chunk holds one page or more, so the chunk count c is from 2 to
+    ``n_pages``, and the run writes the numbers 1 to c with ``_chunk_pad(c)``
+    digits. The largest count with ``pad`` digits is ``min(n_pages, 10**pad - 1)``.
+    """
+    paths: list[Path] = []
+    for pad in range(_chunk_pad(2), _chunk_pad(n_pages) + 1):
+        top = min(n_pages, 10**pad - 1)
+        paths += [_chunk_path(output, number, pad) for number in range(1, top + 1)]
+    return paths
+
+
+def _page_count(pdf_bytes: bytes) -> int:
+    """Return the page count of ``pdf_bytes``. It is the upper bound of the chunk count."""
+    with pikepdf.open(io.BytesIO(pdf_bytes)) as pdf:
+        return len(pdf.pages)
+
+
+def _chunk_prover(options: CompressOptions, output_bytes: bytes, started: float) -> Prover:
+    """Return the prover of the resource pruning of each chunk (hankpdf.sandbox.prover).
+
+    The proof runs in a capped worker job with the cap of one page job of
+    this run (``--max-worker-memory-mb`` applies). It runs in this process
+    only when the page jobs of this run ran here by HANKPDF_INLINE_BELOW_PAGES:
+    the run processed the pages of ``output_bytes``.
+
+    ``started`` is the ``time.monotonic()`` value at the start of the run.
+    The proofs of all chunks end at ``started`` plus
+    ``options.total_timeout_seconds`` (0: no total limit). After that time
+    no proof job starts, and the pages of each later chunk that can reach
+    images of other chunks are counted in removed-page-resources-may-remain-N.
+    """
+    total = options.total_timeout_seconds
+    return subset_prover(
+        n_pages=_page_count(output_bytes),
+        mem_cap_bytes=_compute_worker_mem_cap(len(output_bytes), 1, options),
+        deadline=started + total if total > 0 else None,
+    )
+
+
+def _existing_chunk_files(output: Path) -> list[Path]:
+    """Return the files in the directory of ``output`` that have its chunk name pattern.
+
+    Matches ``{base}_NNN{ext}`` with 3 or more digits, so a file of an
+    earlier 1,200-chunk run (``_0150``) is found by a 50-chunk run. An
+    image export uses the same pattern for its page files. Raises OSError
+    when the directory cannot be listed (a directory that the user can
+    write but not read).
+    """
+    pattern = re.compile(rf"^{re.escape(output.stem)}_(\d{{3,}}){re.escape(output.suffix)}$")
+    if not output.parent.exists():
+        return []
+    return [p for p in output.parent.iterdir() if pattern.match(p.name)]
+
+
+@dataclasses.dataclass
+class _StaleCheck:
+    """The files that existed before the write and that this run can leave stale.
+
+    ``listed`` is False when the output directory could not be listed: the
+    CLI then cannot say which files are stale, and says that instead.
+    """
+
+    chunk_pattern: list[Path]
+    unsplit: Path | None
+    listed: bool
+
+
+def _stale_check_before_write(output: Path, input_path: Path | None) -> _StaleCheck:
+    """List, before the first write, the files that this run can leave stale.
+
+    The files of the chunk pattern of ``output`` and ``output`` itself. The
+    input file is never stale: it is not output of an earlier run (SPEC
+    section 2.1 allows ``-o`` equal to the input).
+    """
+
+    def not_input(path: Path) -> bool:
+        return input_path is None or str(input_path) == "-" or not _is_same_file(input_path, path)
+
+    try:
+        chunk_pattern = [p for p in _existing_chunk_files(output) if not_input(p)]
+        unsplit = output if output.exists() and not_input(output) else None
+    except OSError:
+        return _StaleCheck([], None, listed=False)
+    return _StaleCheck(chunk_pattern, unsplit, listed=True)
+
+
+def _report_stale_files(
+    check: _StaleCheck, written: list[Path], *, wrote_split: bool, label: str | Path | None
+) -> None:
+    """Print W-STALE-CHUNK-FILES for each earlier file that this run did not write.
+
+    The rule compares names, not numbers: a file of the chunk pattern that
+    this run did not write is stale, whatever its number or digit count, and
+    so is an unsplit ``-o`` file when this run wrote files with other names
+    (chunks, or image pages). Every write path calls this. Not suppressed by
+    --quiet (SPEC section 8.5.1): batch jobs glob ``{base}_*{ext}``.
+    """
+    if not check.listed:
+        print(
+            _warn(
+                "W-STALE-CHECK-FAILED",
+                "the output directory cannot be listed, so the CLI cannot say "
+                "whether files of an earlier run remain there",
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+        return
+    names = {p.name for p in written}
+    stale = [p for p in check.chunk_pattern if p.name not in names]
+    if wrote_split and check.unsplit is not None and check.unsplit.name not in names:
+        stale.append(check.unsplit)
+    if not stale:
+        return
+    shown = sorted(redact_filename(p) for p in stale)
+    print(
+        _warn(
+            "W-STALE-CHUNK-FILES",
+            f"{len(stale)} stale file(s) of an earlier run remain in the output "
+            f"directory: {shown}. This run did not write them. Remove them if "
+            "they no longer belong to this output.",
+            input_name=label,
+        ),
+        file=sys.stderr,
+    )
+
+
+@dataclasses.dataclass
+class _ChunkFile:
+    """What the CLI keeps of a written file. It never keeps the file bytes.
+
+    ``pages`` are the 1-based numbers of the pages of the output document
+    in this file.
+    """
+
+    path: Path
+    size: int
+    over_cap: bool
+    sha256: str = ""
+    pages: tuple[int, ...] = ()
+
+
+def _written_file(path: Path, data: bytes, pages: tuple[int, ...]) -> _ChunkFile:
+    return _ChunkFile(
+        path, len(data), over_cap=False, sha256=hashlib.sha256(data).hexdigest(), pages=pages
+    )
+
+
+class _ChunkWriter:
+    """Write the chunks of :func:`iter_chunks` one at a time.
+
+    The CLI holds one chunk while it writes it (two at the start, to tell one
+    chunk from many) and keeps only the name, size, hash, page range and
+    flags of each chunk, so the memory of the chunk phase does not grow with
+    the chunk count.
+
+    Chunk names. A chunk holds one page or more, so the page count bounds
+    the chunk count. When every count up to the page count has 3-digit
+    numbers (999 pages or fewer), each chunk goes to its final name at once.
+    Otherwise the padding is known only after the last chunk: each chunk goes
+    to a hidden staging directory in the output directory, and after the last
+    chunk the CLI renames each one to its final name. The names are then the
+    names that the earlier code (which built all chunks first) gave.
+
+    Failures follow the rule of the earlier code: the chunks written before a
+    failed write stay under their final names and the CLI lists them. A
+    staged run first counts the chunks that remain (it builds and drops
+    them) to know the padding. When the split itself fails in a staged run,
+    the count is not known and the staged chunks are removed.
+    """
+
+    def __init__(self, output: Path, label: str | Path | None, *, staged: bool) -> None:
+        self.output = output
+        self.label = label
+        self.prefix = _line_prefix(label)
+        self.files: list[_ChunkFile] = []
+        # The strip codes and page flags of each chunk, without its bytes.
+        self.meta: list[Chunk] = []
+        self.stage_dir: Path | None = None
+        if staged:
+            # OSError (a directory where no directory can be made) reaches
+            # the caller, which reports it as E-OUTPUT-WRITE.
+            self.stage_dir = Path(tempfile.mkdtemp(prefix=".hankpdf-chunks-", dir=output.parent))
+
+    def cleanup(self) -> None:
+        """Remove the staging directory and every chunk that is still in it."""
+        if self.stage_dir is not None:
+            shutil.rmtree(self.stage_dir, ignore_errors=True)
+            self.stage_dir = None
+
+    def run(self, pending: list[Chunk], stream: Iterator[Chunk], n_pages: int) -> int | None:
+        """Write every chunk; return an exit code when the run stops, else None.
+
+        ``pending`` holds the chunks that the caller already took from
+        ``stream``; this method empties it, so the caller keeps no reference.
+        """
+        while True:
+            try:
+                chunk = pending.pop(0) if pending else next(stream, None)
+            except Exception as exc:  # noqa: BLE001 - any split failure: report it, keep the rule
+                return self._split_failed(exc)
+            if chunk is None:
+                break
+            number = len(self.files) + 1
+            if number > n_pages:
+                # A chunk holds a page: more chunks than pages is a split bug.
+                return self._split_failed(RuntimeError("the split gave more chunks than pages"))
+            target = self._target(number)
+            try:
+                _atomic_write_bytes(target, chunk.data)
+            except OSError as exc:
+                del chunk
+                return self._write_failed(exc, number, stream)
+            self.files.append(
+                _ChunkFile(
+                    target,
+                    len(chunk.data),
+                    chunk.over_cap,
+                    hashlib.sha256(chunk.data).hexdigest(),
+                    tuple(i + 1 for i in chunk.pages),
+                )
+            )
+            self.meta.append(
+                Chunk(
+                    data=b"",
+                    pages=chunk.pages,
+                    strips=chunk.strips,
+                    over_cap=chunk.over_cap,
+                    pages_kept_whole=chunk.pages_kept_whole,
+                )
+            )
+            # Drop the chunk before the split builds the next one.
+            chunk = None
+        return self._publish(len(self.files))
+
+    def _target(self, number: int) -> Path:
+        if self.stage_dir is None:
+            return _chunk_path(self.output, number, _CHUNK_PAD_MIN)
+        return self.stage_dir / f"{number}{self.output.suffix}"
+
+    def _publish(self, count: int) -> int | None:
+        """Give each staged chunk its final name for a run of ``count`` chunks."""
+        if self.stage_dir is None:
+            return None
+        pad = _chunk_pad(count)
+        for number, written in enumerate(self.files, start=1):
+            final = _chunk_path(self.output, number, pad)
+            try:
+                written.path.replace(final)
+            except OSError as exc:
+                rc = _output_write_failed(exc, final, self.label, done=number - 1, total=count)
+                del self.files[number - 1 :]
+                self._list_written()
+                return rc
+            written.path = final
+        _fsync_dir(self.output.parent)
+        return None
+
+    def _list_written(self) -> None:
+        if self.files:
+            print(
+                f"{self.prefix} wrote these before failure: "
+                f"{[redact_filename(f.path) for f in self.files]}",
+                file=sys.stderr,
+            )
+
+    def _write_failed(self, exc: OSError, number: int, stream: Iterator[Chunk]) -> int:
+        """Report a failed write of chunk ``number``; the chunks before it stay."""
+        done = number - 1
+        if self.stage_dir is None:
+            rc = _output_write_failed(
+                exc, _chunk_path(self.output, number, _CHUNK_PAD_MIN), self.label, done=done
+            )
+            self._list_written()
+            return rc
+        # Staged: count the chunks that remain to know the padding of the names.
+        remaining = 0
+        try:
+            for _ in stream:
+                remaining += 1
+        except Exception:  # noqa: BLE001 - the count is not known: name no chunk
+            rc = _output_write_failed(
+                exc, self.output, self.label, done=0, what=f"chunk {number} of the output file"
+            )
+            print(
+                f"{self.prefix} removed the {done} chunk files written before the failure: "
+                "the chunk count, and so their names, is not known",
+                file=sys.stderr,
+            )
+            return rc
+        total = number + remaining
+        failed_name = _chunk_path(self.output, number, _chunk_pad(total))
+        rc = _output_write_failed(exc, failed_name, self.label, done=done, total=total)
+        # A failed rename prints its own line and lists the renamed chunks.
+        if self._publish(total) is None:
+            self._list_written()
+        return rc
+
+    def _split_failed(self, exc: Exception) -> int:
+        """Report a failure of the split itself (not a write)."""
+        cause = _split_cause(exc)
+        if self.stage_dir is None:
+            message = f"the split into chunks failed after {len(self.files)} chunk files: {cause}"
+        else:
+            message = (
+                f"the split into chunks failed: {cause}. The CLI removed the "
+                f"{len(self.files)} chunk files that it wrote, because the chunk "
+                "count, and so their names, is not known"
+            )
+        print(_warn_error("E-ENGINE-ERROR", message, input_name=self.label), file=sys.stderr)
+        if self.stage_dir is None:
+            self._list_written()
+        return EXIT_ENGINE_ERROR
+
+
+def _split_cause(exc: Exception) -> str:
+    """Describe a failure of the split without text that can come from the document.
+
+    An error of hankpdf or of Python itself keeps its message. An error
+    whose class comes from another package (``pikepdf.PdfError``, the qpdf
+    errors) gives its class only: a qpdf message can quote a token of the
+    file. An OSError keeps only its errno and strerror (:func:`_os_error_cause`).
+    """
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {_os_error_cause(exc)}"
+    module = type(exc).__module__
+    if module == "builtins" or module.startswith("hankpdf"):
+        return f"{type(exc).__name__}: {exc}"
+    return f"{type(exc).__name__} (the message is not shown)"
+
+
+def _print_split_warnings(meta: list[Chunk], label: str | Path | None) -> None:
+    """Print the links, bookmarks and structure that the split removed, and the kept resources.
+
+    Not suppressed by --quiet: each is data that the chunks carry or do not
+    carry, unlike the merged output.
+    """
+    links_removed = cross_chunk_removals(meta)
+    if links_removed:
+        print(
+            _warn(
+                "W-CHUNK-LINKS-REMOVED",
+                f"{links_removed} link(s), bookmark(s) or named destination(s) "
+                "pointed into another chunk and were removed from the chunk "
+                "that held them.",
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+    structure_removed = chunk_structure_removals(meta)
+    if structure_removed:
+        print(
+            _warn(
+                "W-CHUNK-STRUCTURE-REMOVED",
+                "the split removed document structure from the chunks: "
+                + ", ".join(structure_removed),
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+    kept_whole = sum(c.pages_kept_whole for c in meta)
+    if kept_whole:
+        code = chunk_warnings(0, kept_whole)[0]
+        print(
+            _warn(
+                "W-CHUNK-RESOURCES-KEPT",
+                f"{kept_whole} page(s) kept their whole resources in their chunk, so "
+                "image data of pages in other chunks can remain in a chunk "
+                f"(report warning {code}).",
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+
+
+@dataclasses.dataclass
+class _WriteOutcome:
+    """What the PDF write of a run did, for the report and the sidecar.
+
+    ``files``: every file written, in order. ``split``: True when the files
+    are chunks (names ``{base}_NNN{ext}``), False when the run wrote ``-o``
+    itself. ``warnings`` and ``strips``: what the write adds to the report.
+    """
+
+    files: list[_ChunkFile]
+    split: bool = False
+    warnings: tuple[str, ...] = ()
+    strips: tuple[str, ...] = ()
+
+
+def _split_source(output_bytes: bytes, password: str | None) -> tuple[bytes, bool]:
+    """Return the bytes that the split reads, and True when they are a decrypted copy.
+
+    The split opens the document with no password, so an encrypted output
+    (a passthrough of an encrypted input) is decrypted first with the
+    password of the run, through the save helper. Its chunks are then not
+    encrypted, as the output of a compressed encrypted input and the page
+    subset of a passthrough are not (report warning output-not-encrypted).
+    """
+    with pikepdf.open(io.BytesIO(output_bytes), password=password or "") as pdf:
+        if not pdf.is_encrypted:
+            return output_bytes, False
+        return save_pdf(pdf), True
+
+
+def _write_whole(
+    args: argparse.Namespace,
+    output_bytes: bytes,
+    n_pages: int,
+    label: str | Path | None,
+    *,
+    over_cap_reason: str | None = None,
+) -> tuple[int | None, _WriteOutcome | None]:
+    """Write ``output_bytes`` to ``-o`` itself.
+
+    ``over_cap_reason``: the output is over --max-output-mb and is written
+    whole for this reason (the line W-SINGLE-CHUNK-OVERSIZE gives it, and
+    the report gets chunks-over-cap-1).
+    """
+    try:
+        _atomic_write_bytes(args.output, output_bytes)
+    except OSError as exc:
+        return _output_write_failed(exc, args.output, label), None
+    written = _written_file(args.output, output_bytes, tuple(range(1, n_pages + 1)))
+    if over_cap_reason is None:
+        return None, _WriteOutcome([written])
+    written.over_cap = True
+    warnings = chunk_warnings(1, 0)
+    if not args.quiet:
+        print(
+            _warn(
+                "W-SINGLE-CHUNK-OVERSIZE",
+                f"output exceeds --max-output-mb cap "
+                f"({len(output_bytes) / (1024 * 1024):.2f} MB > "
+                f"{args.max_output_mb:.3f} MB); {over_cap_reason}; the oversize "
+                f"output was retained (report warning {warnings[0]}).",
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+    return None, _WriteOutcome([written], warnings=warnings)
+
+
+def _write_chunks(
+    args: argparse.Namespace,
+    options: CompressOptions,
+    output_bytes: bytes,
+    label: str | Path | None,
+    *,
+    started: float,
+) -> tuple[int | None, _WriteOutcome | None]:
+    """Split ``output_bytes`` for --max-output-mb and write each chunk as the split gives it.
+
+    The caller calls this only when ``output_bytes`` is over the cap and is
+    not a signed passthrough. ``started`` (``time.monotonic()`` at the start
+    of the run) bounds the proofs of the chunks (:func:`_chunk_prover`).
+
+    Returns (exit code, None) when the run stops, else (None, the outcome:
+    the files, and for the report the job warnings of the split
+    (``chunks-over-cap-N``, ``removed-page-resources-may-remain-N``,
+    ``output-not-encrypted``) and its strip codes).
+
+    The input-clash rule (security review E12): before the first write the
+    CLI checks every chunk name that a split of the document's pages can use
+    (:func:`_possible_chunk_paths`), because the chunk count is known only
+    after the last chunk. A refused run writes nothing. A name that a run
+    can use is in that list, and a name that does not exist cannot be the
+    input, so the check is complete. It refuses more names than the final
+    count uses (a 10-page document in 2 chunks refuses ``_007`` too).
+    """
+    max_bytes = int(args.max_output_mb * 1024 * 1024)
+    output: Path = args.output
+    pending: list[Chunk] = []
+    try:
+        source, decrypted = _split_source(output_bytes, options.password)
+        n_pages = _page_count(source)
+        stream = iter_chunks(
+            source,
+            max_bytes=max_bytes,
+            keep_embedded_files=options.allow_embedded_files,
+            prover=_chunk_prover(options, source, started),
+        )
+        pending.append(next(stream))
+        second = next(stream, None)
+    except Exception as exc:  # noqa: BLE001 - no file is written yet
+        message = f"the split into chunks failed: {_split_cause(exc)}"
+        print(_warn_error("E-ENGINE-ERROR", message, input_name=label), file=sys.stderr)
+        return EXIT_ENGINE_ERROR, None
+    if second is None:
+        # One chunk: it goes to -o itself. A chunk that is the source
+        # unchanged and still over the cap (one page) is written as the
+        # output bytes, so an encrypted output stays encrypted. A decrypted
+        # source that fits the cap is written as its one chunk.
+        chunk = pending.pop()
+        if chunk.data is source and (not decrypted or chunk.over_cap):
+            return _write_whole(
+                args,
+                output_bytes,
+                n_pages,
+                label,
+                over_cap_reason="a single page cannot be split further",
+            )
+        rc, outcome = _write_whole(
+            args,
+            chunk.data,
+            len(chunk.pages),
+            label,
+            over_cap_reason="the chunk cannot be split further" if chunk.over_cap else None,
+        )
+        if outcome is None:
+            return rc, None
+        meta = [dataclasses.replace(chunk, data=b"")]
+        _print_split_warnings(meta, label)
+        outcome.warnings = (
+            *outcome.warnings,
+            *chunk_warnings(0, chunk.pages_kept_whole),
+            *_decrypted_warning(decrypted=decrypted, label=label),
+        )
+        outcome.strips = _sum_strips(meta)
+        return None, outcome
+    pending.append(second)
+    del second
+
+    clash = _refuse_if_derived_is_input(args.input, _possible_chunk_paths(output, n_pages))
+    if clash is not None:
+        return clash, None
+
+    try:
+        writer = _ChunkWriter(output, label, staged=_chunk_pad(n_pages) > _CHUNK_PAD_MIN)
+    except OSError as exc:
+        return _output_write_failed(exc, output, label, what="the staging directory of"), None
+    try:
+        rc = writer.run(pending, stream, n_pages)
+    finally:
+        writer.cleanup()
+    if rc is not None:
+        return rc, None
+    count = len(writer.files)
+    _print_split_warnings(writer.meta, label)
+    # (chunk number, path): the number names a chunk without its file name,
+    # which stderr shows only redacted.
+    oversize = [(i, f.path) for i, f in enumerate(writer.files, start=1) if f.over_cap]
+    warnings = chunk_warnings(len(oversize), sum(c.pages_kept_whole for c in writer.meta))
+    if not args.quiet:
+        print(
+            f"{writer.prefix} wrote {count} chunks "
+            f"({args.max_output_mb:.1f} MB cap); "
+            f"sizes: {[f'{f.size / (1024 * 1024):.2f} MB' for f in writer.files]}",
+            file=sys.stderr,
+        )
+        if oversize:
+            print(
+                _warn(
+                    "W-CHUNKS-EXCEED-CAP",
+                    f"{len(oversize)} chunk(s) exceed the cap, because a page or data "
+                    "that every chunk needs is larger than the cap: chunk number(s) "
+                    f"{[i for i, _ in oversize]}: {[redact_filename(p) for _, p in oversize]} "
+                    f"(report warning {warnings[0]}).",
+                    input_name=label,
+                ),
+                file=sys.stderr,
+            )
+    return None, _WriteOutcome(
+        list(writer.files),
+        split=True,
+        warnings=(*warnings, *_decrypted_warning(decrypted=decrypted, label=label)),
+        strips=_sum_strips(writer.meta),
+    )
+
+
+def _decrypted_warning(*, decrypted: bool, label: str | Path | None) -> tuple[str, ...]:
+    """Return ``("output-not-encrypted",)`` and print its stderr line when the split decrypted.
+
+    Not suppressed by --quiet: the files lost the protection of the input.
+    """
+    if not decrypted:
+        return ()
+    print(
+        _warn(
+            "W-OUTPUT-NOT-ENCRYPTED",
+            "the output is encrypted, and its chunks are not: a chunk is a new "
+            "document, and it has no password and every permission (report warning "
+            "output-not-encrypted)",
+            input_name=label,
+        ),
+        file=sys.stderr,
+    )
+    return ("output-not-encrypted",)
+
+
+def _sum_strips(meta: list[Chunk]) -> tuple[str, ...]:
+    """Return the strip codes of the chunks, summed over the chunks, as ``<code>-<count>``."""
+    totals: dict[str, int] = {}
+    for chunk in meta:
+        for entry in chunk.strips:
+            code, _, count = entry.rpartition("-")
+            totals[code] = totals.get(code, 0) + int(
+                count
+            )  # int-ok: digits of a strip code of ours
+    return tuple(f"{code}-{n}" for code, n in sorted(totals.items()))
+
+
+def _merge_strips(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
+    """Return ``first`` with the counts of ``second`` added; new codes follow, in order.
+
+    >>> _merge_strips(("acroform-1", "javascript-action-2"), ("acroform-6", "struct-tree-6"))
+    ('acroform-7', 'javascript-action-2', 'struct-tree-6')
+    """
+    totals: dict[str, int] = {}
+    for entry in (*first, *second):
+        code, _, count = entry.rpartition("-")
+        totals[code] = totals.get(code, 0) + int(count)  # int-ok: digits of a strip code of ours
+    return tuple(f"{code}-{n}" for code, n in totals.items())
+
+
+def _write_pdf_files(
+    args: argparse.Namespace,
+    options: CompressOptions,
+    output_bytes: bytes,
+    report: CompressReport,
+    label: str | Path | None,
+    *,
+    started: float,
+) -> tuple[int | None, _WriteOutcome | None]:
+    """Write the PDF output to its file or files; return (exit code, None) or (None, outcome).
+
+    The rule of --max-output-mb:
+
+    - No cap, or an output at or below the cap: ``-o`` gets the output.
+    - A signed passthrough (``signature_state`` ``passthrough-preserved``)
+      is never split: the output is the signed input byte for byte, and a
+      chunk would lose the signature. Over the cap it is written whole, with
+      W-SINGLE-CHUNK-OVERSIZE and the report warning chunks-over-cap-1.
+    - Else the split writes the chunks (:func:`_write_chunks`).
+
+    Every path looks for stale files of an earlier run first and reports
+    them after the write (:func:`_report_stale_files`).
+    """
+    output: Path = args.output
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _output_write_failed(exc, output, label), None
+    check = _stale_check_before_write(output, args.input)
+    n_pages = report.pages
+    if args.max_output_mb is None or len(output_bytes) <= int(args.max_output_mb * 1024 * 1024):
+        rc, outcome = _write_whole(args, output_bytes, n_pages, label)
+    elif report.signature_state == "passthrough-preserved":
+        rc, outcome = _write_whole(
+            args,
+            output_bytes,
+            n_pages,
+            label,
+            over_cap_reason=(
+                "the CLI did not split it, because the output is the signed input "
+                "byte for byte (--preserve-signatures) and a chunk would lose the signature"
+            ),
+        )
+    else:
+        rc, outcome = _write_chunks(args, options, output_bytes, label, started=started)
+    if outcome is None:
+        return rc, None
+    _report_stale_files(
+        check, [f.path for f in outcome.files], wrote_split=outcome.split, label=label
+    )
+    return None, outcome
+
+
+def _manifest_sha256(files: list[_ChunkFile]) -> str:
+    """Return the SHA-256 of the ``sha256sum`` lines of ``files``, in order.
+
+    For files ``doc_001.pdf`` and ``doc_002.pdf`` in the current directory,
+    ``sha256sum doc_001.pdf doc_002.pdf | sha256sum`` gives the same value.
+    """
+    lines = "".join(f"{f.sha256}  {f.path.name}\n" for f in files)
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _report_for_files(report: CompressReport, outcome: _WriteOutcome) -> CompressReport:
+    """Return ``report`` with what the write added: warnings, strips, and the written bytes.
+
+    ``output_bytes`` is the sum of the bytes of the written files and
+    ``ratio`` the input bytes over it. ``output_sha256`` is the SHA-256 of
+    the one written file; for more than one file it is the SHA-256 of their
+    ``sha256sum`` lines (:func:`_manifest_sha256`). The per-file values are
+    in the ``output_files`` key of the JSON report (:func:`_format_report`).
+    """
+    total = sum(f.size for f in outcome.files)
+    sha = outcome.files[0].sha256 if len(outcome.files) == 1 else _manifest_sha256(outcome.files)
+    warnings = report.warnings
+    for code in outcome.warnings:
+        if code not in warnings:
+            warnings = (*warnings, code)
+    return dataclasses.replace(
+        report,
+        warnings=warnings,
+        strips=_merge_strips(report.strips, outcome.strips),
+        output_bytes=total,
+        output_sha256=sha,
+        ratio=report.input_bytes / max(1, total),
+    )
+
+
+def _format_report(report: CompressReport, fmt: str, files: list[_ChunkFile] | None = None) -> str:
+    """Return the report line of ``fmt`` (``none``, ``text``, ``json``, ``jsonl``).
+
+    ``files``: the files that the run wrote. The JSON report then has one
+    more key than the CompressReport fields, ``output_files``: one entry
+    per file, in order, with its bytes, its SHA-256 and the 1-based pages of
+    the output document in it. The entries hold no file name (THREAT_MODEL
+    section 5); the sidecar has the names.
+    """
     if fmt == "none":
         return ""
     if fmt in {"json", "jsonl"}:
         payload = asdict(report)
+        if files is not None:
+            payload["output_files"] = [
+                {"bytes": f.size, "sha256": f.sha256, "pages": list(f.pages)} for f in files
+            ]
         # Enums / VerifierResult need flattening; asdict handles frozen dataclasses.
         return json.dumps(payload, default=str)
     # Plain text
@@ -759,6 +2120,8 @@ def _format_report(report, fmt: str) -> str:  # type: ignore[no-untyped-def]
     suffix = f" verifier={v_status}"
     if report.warnings:
         suffix += f" warnings={len(report.warnings)}"
+    if files is not None and len(files) > 1:
+        suffix += f" files={len(files)}"
     return (
         f"ok  {report.input_bytes:,} -> {report.output_bytes:,} bytes "
         f"({pct:.1f}%, ratio {report.ratio:.2f}x, {report.pages} pages, "
@@ -766,19 +2129,64 @@ def _format_report(report, fmt: str) -> str:  # type: ignore[no-untyped-def]
     )
 
 
+def _image_export_failed(
+    exc: Exception,
+    label: str | Path | None,
+    *,
+    written: list[Path],
+    total: int,
+) -> int:
+    """Report a failed image export; return its exit code.
+
+    The error goes through :func:`_engine_error_exit` (a ``CompressError``)
+    or gives ``E-ENGINE-ERROR`` (a ``RuntimeError`` of a page, with the page
+    number). When pages were written before the failure,
+    ``W-IMAGE-EXPORT-PARTIAL-FAILURE`` gives the count and the CLI lists them.
+    """
+    if written:
+        print(
+            _warn_error(
+                "W-IMAGE-EXPORT-PARTIAL-FAILURE",
+                f"image export failed after writing {len(written)}/{total} pages",
+                input_name=label,
+            ),
+            file=sys.stderr,
+        )
+    if isinstance(exc, CompressError):
+        rc = _engine_error_exit(exc, label)
+    else:
+        print(_warn_error("E-ENGINE-ERROR", str(exc), input_name=label), file=sys.stderr)
+        rc = EXIT_ENGINE_ERROR
+    if written:
+        print(
+            f"{_line_prefix(label)} wrote these before failure: "
+            f"{[redact_filename(p) for p in written]}",
+            file=sys.stderr,
+        )
+    return rc
+
+
 def _run_image_export(
     args: argparse.Namespace,
     input_bytes: bytes,
     only_pages: set[int] | None,
     image_format: str,
+    options: CompressOptions,
 ) -> int:
     """Image-export path: skip the MRC/compress pipeline, render each
-    requested page as JPEG/PNG. Invoked from main() when the user picks
-    jpeg/png via --output-format or an image extension on -o.
+    requested page as JPEG/PNG/WebP. Invoked from main() when the user picks
+    an image format via --output-format or an image extension on -o.
+
+    ``options`` is the one CompressOptions that main() built; it carries the
+    password, which the CLI reads only once (HANKPDF_PASSWORD is gone from
+    the environment after that read), and the limits of the page jobs
+    (--max-worker-memory-mb, --per-page-timeout-seconds,
+    --total-timeout-seconds): each page renders in a worker process
+    (:func:`hankpdf.engine.image_export.iter_pages_as_images`).
     """
     _label = _input_label(args.input)
     _prefix = _line_prefix(_label)
-    password = _read_password(args)
+    password = options.password
 
     # --max-output-mb is a PDF-only concept (it splits a merged PDF into
     # size-bounded sibling files). In image-export mode each page is
@@ -794,49 +2202,14 @@ def _run_image_export(
             file=sys.stderr,
         )
 
-    # Determine total page count via a triage. Route specific
-    # CompressError subclasses to their own exit codes BEFORE the
-    # generic catch-all, so upstream can distinguish a decompression
-    # bomb or malicious PDF from a plain corrupt one.
+    # Triage, then the same safety gates as compress(): encrypted, signed,
+    # certified and oversize inputs are refused whatever the output format,
+    # and each typed error has the exit code of the PDF path.
     try:
         tri = triage(input_bytes, password=password)
-    except MaliciousPDFError as e:
-        print(
-            _refuse("E-INPUT-MALICIOUS", f"malicious PDF ({e})", input_name=_label), file=sys.stderr
-        )
-        return EXIT_MALICIOUS
-    except DecompressionBombError as e:
-        print(
-            _refuse("E-INPUT-DECOMPRESSION-BOMB", f"decompression bomb ({e})", input_name=_label),
-            file=sys.stderr,
-        )
-        return EXIT_DECOMPRESSION_BOMB
+        _decision = _enforce_input_policy(tri, options, input_bytes)
     except CompressError as e:
-        print(_refuse("E-INPUT-CORRUPT", str(e), input_name=_label), file=sys.stderr)
-        return EXIT_CORRUPT
-
-    # Enforce the same safety gates as compress(). Encrypted/signed/oversize
-    # PDFs must be refused regardless of output format.
-    try:
-        _decision = _enforce_input_policy(tri, _build_options(args), input_bytes)
-    except EncryptedPDFError as e:
-        print(
-            _refuse("E-INPUT-ENCRYPTED", f"encrypted without password ({e})", input_name=_label),
-            file=sys.stderr,
-        )
-        return EXIT_ENCRYPTED
-    except CertifiedSignatureError as e:
-        print(
-            _refuse("E-INPUT-CERTIFIED", f"certifying signature ({e})", input_name=_label),
-            file=sys.stderr,
-        )
-        return EXIT_CERTIFIED_SIG
-    except SignedPDFError as e:
-        print(_refuse("E-INPUT-SIGNED", f"signed PDF ({e})", input_name=_label), file=sys.stderr)
-        return EXIT_SIGNED
-    except OversizeError as e:
-        print(_refuse("E-INPUT-OVERSIZE", f"oversize ({e})", input_name=_label), file=sys.stderr)
-        return EXIT_OVERSIZE
+        return _engine_error_exit(e, _label)
 
     # Image-export can't honor --preserve-signatures: passthrough means
     # "return input bytes verbatim", but the user asked for JPEG/PNG/WebP
@@ -857,37 +2230,37 @@ def _run_image_export(
     if only_pages is not None:
         out_of_range = [p for p in only_pages if p < 1 or p > tri.pages]
         if out_of_range:
-            print(
-                f"error: --pages requested {format_page_list_short(out_of_range)} "
+            return _usage_error(
+                f"--pages requested {format_page_list_short(out_of_range)} "
                 f"but input has {tri.pages} pages",
-                file=sys.stderr,
+                _label,
             )
-            return EXIT_USAGE
         page_indices = sorted(p - 1 for p in only_pages)
     else:
         page_indices = list(range(tri.pages))
 
     if not page_indices:
-        print(
-            "error: --pages parsed to an empty set (no pages selected); "
+        return _usage_error(
+            "--pages parsed to an empty set (no pages selected); "
             "provide at least one 1-indexed page number",
-            file=sys.stderr,
+            _label,
         )
-        return EXIT_USAGE
 
     # Stdout (-o -) only supports a single image. Check up front so we
     # don't spin up rasterize just to reject after the fact.
     n = len(page_indices)
     if str(args.output) == "-" and n != 1:
-        print(
-            f"error: -o - (stdout) supports exactly one image; "
+        return _usage_error(
+            f"-o - (stdout) supports exactly one image; "
             f"got {n} (use --pages to select a single page)",
-            file=sys.stderr,
+            _label,
         )
-        return EXIT_USAGE
 
     if str(args.output) != "-":
-        args.output.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _output_write_failed(exc, args.output, _label, what="the output directory of")
 
     out_ext = {"jpeg": ".jpg", "png": ".png", "webp": ".webp"}[image_format]
     # Map each valid image ext to its canonical image_format to detect
@@ -906,6 +2279,36 @@ def _run_image_export(
     requested_ext = args.output.suffix.lower()
     ext_matches_format = ext_to_format.get(requested_ext.lstrip(".")) == image_format
     final_ext = requested_ext if ext_matches_format else out_ext
+
+    # Scale pad width so 1200-page exports don't mix 3- and 4-digit
+    # filenames (which sort-lex wrong: out_100 < out_99). The width
+    # tracks both count AND the largest page number we might print,
+    # since --pages can select a sparse range.
+    largest_num = max(page_indices) + 1 if page_indices else 1
+    pad_w = max(3, len(str(n)), len(str(largest_num)))
+    # The file of one page: -o itself, or -o with the extension of the format.
+    single_target = args.output if ext_matches_format else parent / f"{base}{final_ext}"
+
+    # Every file name is known now, before the rasterize: refuse a run whose
+    # derived name is the input file (security review E12).
+    if str(args.output) != "-":
+        if n == 1 and ext_matches_format:
+            clash = _refuse_if_derived_is_input(args.input, [], explicit=args.output)
+        elif n == 1:
+            clash = _refuse_if_derived_is_input(args.input, [single_target])
+        else:
+            clash = _refuse_if_derived_is_input(
+                args.input,
+                [parent / f"{base}_{i + 1:0{pad_w}d}{final_ext}" for i in page_indices],
+            )
+        if clash is not None:
+            return clash
+
+    # Files of an earlier export that this run can leave stale: the page
+    # files of the name pattern, and the one-page file.
+    stale_check = (
+        _stale_check_before_write(single_target, args.input) if str(args.output) != "-" else None
+    )
 
     # Progress: tqdm bar ticks on each encoded page, so a 400-page PNG
     # export shows real progress (was silent while ~8 GB buffered in
@@ -927,6 +2330,8 @@ def _run_image_export(
         if _bar is not None and phase == "page_done":
             _bar.update(1)
 
+    written_paths: list[Path] = []
+    total_bytes = 0
     try:
         pages_iter = iter_pages_as_images(
             input_bytes,
@@ -939,103 +2344,113 @@ def _run_image_export(
             webp_lossless=args.webp_lossless,
             progress_callback=_progress,
             password=password,
+            options=options,
         )
-
-        if n == 1:
-            # Single-page fast path: either stream to stdout or write to
-            # the (possibly-ext-normalized) -o target.
-            blob = next(iter(pages_iter))
-            if str(args.output) == "-":
-                sys.stdout.buffer.write(blob)
-                return EXIT_OK
-            target = args.output if ext_matches_format else parent / f"{base}{final_ext}"
-            _atomic_write_bytes(target, blob)
-            if not args.quiet:
-                print(
-                    f"{_prefix} wrote {target} ({len(blob):,} bytes, "
-                    f"{image_format} @ {args.image_dpi} DPI)",
-                    file=sys.stderr,
+        try:
+            for page_idx, blob in zip(page_indices, pages_iter, strict=True):
+                if str(args.output) == "-":
+                    stdout_exc = _write_stdout(blob)
+                    if stdout_exc is not None:
+                        return _output_write_failed(stdout_exc, None, _label, what="the image")
+                    return EXIT_OK
+                target = (
+                    single_target
+                    if n == 1
+                    else parent / f"{base}_{page_idx + 1:0{pad_w}d}{final_ext}"
                 )
-        else:
-            total_bytes = 0
-            written_paths: list[Path] = []
-            # Scale pad width so 1200-page exports don't mix 3- and 4-digit
-            # filenames (which sort-lex wrong: out_100 < out_99). The width
-            # tracks both count AND the largest page number we might print,
-            # since --pages can select a sparse range.
-            largest_num = max(page_indices) + 1 if page_indices else 1
-            pad_w = max(3, len(str(n)), len(str(largest_num)))
-            try:
-                for page_idx, blob in zip(page_indices, pages_iter, strict=True):
-                    target = parent / f"{base}_{page_idx + 1:0{pad_w}d}{final_ext}"
+                try:
                     _atomic_write_bytes(target, blob)
-                    written_paths.append(target)
-                    total_bytes += len(blob)
-                    if not args.quiet:
+                except OSError as exc:
+                    rc = _output_write_failed(exc, target, _label, done=len(written_paths), total=n)
+                    if written_paths:
                         print(
-                            f"{_prefix} wrote {target.name} "
-                            f"({len(blob):,} bytes, page {page_idx + 1})",
+                            f"{_prefix} wrote these before failure: "
+                            f"{[redact_filename(p) for p in written_paths]}",
                             file=sys.stderr,
                         )
-            except MaliciousPDFError as exc:
-                print(
-                    _warn_error(
-                        "W-IMAGE-EXPORT-PARTIAL-FAILURE",
-                        f"image export failed after writing {len(written_paths)}/{n} pages: {exc}",
-                        input_name=_label,
-                    ),
-                    file=sys.stderr,
-                )
-                if written_paths:
-                    print(
-                        f"{_prefix} wrote these before failure: {[p.name for p in written_paths]}",
-                        file=sys.stderr,
-                    )
-                return EXIT_MALICIOUS
-            except DecompressionBombError as exc:
-                print(
-                    _warn_error(
-                        "W-IMAGE-EXPORT-PARTIAL-FAILURE",
-                        f"image export failed after writing {len(written_paths)}/{n} pages: {exc}",
-                        input_name=_label,
-                    ),
-                    file=sys.stderr,
-                )
-                if written_paths:
-                    print(
-                        f"{_prefix} wrote these before failure: {[p.name for p in written_paths]}",
-                        file=sys.stderr,
-                    )
-                return EXIT_DECOMPRESSION_BOMB
-            except (RuntimeError, CompressError) as exc:
-                print(
-                    _warn_error(
-                        "W-IMAGE-EXPORT-PARTIAL-FAILURE",
-                        f"image export failed after writing {len(written_paths)}/{n} pages: {exc}",
-                        input_name=_label,
-                    ),
-                    file=sys.stderr,
-                )
-                if written_paths:
-                    print(
-                        f"{_prefix} wrote these before failure: {[p.name for p in written_paths]}",
-                        file=sys.stderr,
-                    )
-                return EXIT_ENGINE_ERROR
-            if not args.quiet:
-                print(
-                    f"{_prefix} exported {n} {image_format} pages "
-                    f"({total_bytes:,} total bytes, {args.image_dpi} DPI)",
-                    file=sys.stderr,
-                )
+                    return rc
+                written_paths.append(target)
+                total_bytes += len(blob)
+                if not args.quiet:
+                    if n == 1:
+                        line = (
+                            f"{_prefix} wrote {redact_filename(target)} ({len(blob):,} bytes, "
+                            f"{image_format} @ {args.image_dpi} DPI)"
+                        )
+                    else:
+                        line = (
+                            f"{_prefix} wrote {redact_filename(target)} "
+                            f"({len(blob):,} bytes, page {page_idx + 1})"
+                        )
+                    if _bar is not None:
+                        _bar.write(line, file=sys.stderr)
+                    else:
+                        print(line, file=sys.stderr)
+        except (CompressError, RuntimeError) as exc:
+            if _bar is not None:
+                _bar.close()
+                _bar = None
+            return _image_export_failed(exc, _label, written=written_paths, total=n)
     finally:
         if _bar is not None:
             _bar.close()
+    if stale_check is not None:
+        _report_stale_files(stale_check, written_paths, wrote_split=n > 1, label=_label)
+    if not args.quiet and n > 1:
+        print(
+            f"{_prefix} exported {n} {image_format} pages "
+            f"({total_bytes:,} total bytes, {args.image_dpi} DPI)",
+            file=sys.stderr,
+        )
     return EXIT_OK
 
 
+def _internal_error(exc: Exception) -> int:
+    """Print the one line of an exception that no handler of the CLI expected; return 30.
+
+    The line gives the class of the exception and the place in hankpdf
+    where it came from (``hankpdf/engine/canonical.py:28``). It does not
+    give the message: the message of a foreign exception can hold a path
+    or text of the document. SPEC section 2.2: no input gives exit 1.
+    """
+    where = ""
+    frames = traceback.extract_tb(exc.__traceback__)
+    ours = [f for f in frames if "/hankpdf/" in f.filename.replace("\\", "/")]
+    if ours:
+        inner = ours[-1]
+        module = inner.filename.replace("\\", "/").rsplit("/hankpdf/", 1)[1]
+        where = f" at hankpdf/{module}:{inner.lineno}"
+    print(
+        _warn_error(
+            "E-ENGINE-ERROR",
+            f"internal error: {type(exc).__name__}{where}. The message is not shown, "
+            "because it can hold a path or text of the document",
+        ),
+        file=sys.stderr,
+    )
+    return EXIT_ENGINE_ERROR
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
+    """Run the CLI and return its exit code (SPEC section 2.2).
+
+    No exception leaves this function, except the ``SystemExit`` of
+    argparse (``--help``, and exit 2 for a refused argument) and
+    ``KeyboardInterrupt``. An exception that no handler expected gives one
+    ``[E-ENGINE-ERROR]`` line (:func:`_internal_error`) and exit 30.
+    """
+    started_at = datetime.datetime.now(datetime.UTC)
+    try:
+        return _main(sys.argv[1:] if argv is None else list(argv), started_at)
+    except Exception as exc:  # noqa: BLE001 - the last handler: no exception leaves main()
+        return _internal_error(exc)
+
+
+def _main(argv: list[str], started_at: datetime.datetime) -> int:
+    args = _parser().parse_args(argv)
+    # First, before any child process starts (--doctor probes, the env
+    # check, the encoders): take the password out of the environment.
+    env_password = _take_env_password()
 
     # Validate user-supplied --correlation-id at the CLI boundary BEFORE
     # the env-check below, so a bad format short-circuits to EXIT_USAGE
@@ -1045,9 +2460,12 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _validate_correlation_id(args.correlation_id)
-        except ValueError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return EXIT_USAGE
+        except ValueError:
+            # The text of the error holds the value: not printed.
+            return _usage_error(
+                "--correlation-id is not valid (the value is not shown): it must "
+                "match [A-Za-z0-9._:-]{1,64}"
+            )
 
     # Generate a correlation id for this invocation and register it with
     # the audit module so every warning_codes stderr line gets stamped.
@@ -1069,16 +2487,35 @@ def main(argv: list[str] | None = None) -> int:
         # at build time (B3). Dev installs just print version + python.
         from hankpdf._version import version_line
 
-        print(version_line())
+        stdout_exc = _write_stdout(version_line() + "\n")
+        if stdout_exc is not None:
+            return _output_write_failed(stdout_exc, None, None, what="the version")
         return EXIT_OK
 
     if args.doctor:
-        print(_doctor_report())
+        stdout_exc = _write_stdout(_doctor_report() + "\n")
+        if stdout_exc is not None:
+            return _output_write_failed(stdout_exc, None, None, what="the environment report")
         return EXIT_OK
 
     if args.input is None or args.output is None:
-        print("error: INPUT and -o/--output are required (or pass --doctor)", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error("INPUT and -o/--output are required (or pass --doctor)")
+
+    # A flag that asks for an output this build cannot make (--legal-mode,
+    # --target-pdfa) is a usage error: one line, exit 40, no traceback. The
+    # check comes before the env check and the input read, and it uses the
+    # same table as compress() (hankpdf._raise_if_not_built).
+    from hankpdf import _raise_if_not_built
+
+    try:
+        _raise_if_not_built(
+            CompressOptions(
+                legal_codec_profile="ccitt-g4" if args.legal_mode else None,
+                target_pdf_a=args.target_pdfa,
+            )
+        )
+    except NotImplementedError as e:
+        return _usage_error(str(e))
 
     # Env check (skippable via HANKPDF_SKIP_ENV_CHECK=1 envvar). Runs AFTER
     # --doctor and AFTER usage validation so:
@@ -1091,7 +2528,8 @@ def main(argv: list[str] | None = None) -> int:
     from hankpdf.exceptions import EnvironmentError as _HankpdfEnvironmentError
 
     try:
-        assert_environment_ready()
+        # jpeg_encoder="pillow" never looks for cjpeg, so the check does not either.
+        assert_environment_ready(probe_mozjpeg=args.jpeg_encoder == "auto")
     except _HankpdfEnvironmentError as e:
         # Multi-line install hint follows the bracketed tag for grep-ability.
         print(
@@ -1101,24 +2539,47 @@ def main(argv: list[str] | None = None) -> int:
         print(str(e), file=sys.stderr)
         return EXIT_ENV_MISSING
 
-    # Read input
+    # Read input: one bounded read for every input (stdin, a file, a FIFO).
+    limit_bytes = int(args.max_input_mb * 1024 * 1024)
     if str(args.input) == "-":
-        input_bytes = sys.stdin.buffer.read()
-    else:
-        size_mb = args.input.stat().st_size / (1024 * 1024)
-        if size_mb > args.max_input_mb:
+        stdin_bytes = _read_stdin_capped(limit_bytes)
+        if len(stdin_bytes) > limit_bytes:
             print(
                 _refuse(
                     "E-INPUT-OVERSIZE",
-                    f"input is {size_mb:.1f} MB, exceeds --max-input-mb={args.max_input_mb} "
-                    f"(default tightened from 2000.0; pass --max-input-mb 2000 to restore "
-                    f"the previous behavior)",
-                    input_name=_input_label(args.input),
+                    f"stdin input exceeds --max-input-mb={args.max_input_mb} "
+                    f"({limit_bytes:,} bytes); the CLI stopped reading at "
+                    f"{limit_bytes + 1:,} bytes",
+                    input_name=None,
                 ),
                 file=sys.stderr,
             )
             return EXIT_OVERSIZE
-        input_bytes = args.input.read_bytes()
+        input_bytes = stdin_bytes
+    else:
+        try:
+            file_bytes, over_size = _read_file_capped(args.input, limit_bytes)
+        except OSError as exc:
+            return _input_read_failed(exc, args.input)
+        if file_bytes is None:
+            if over_size is not None and over_size >= 0:
+                reason = (
+                    f"input is {over_size / (1024 * 1024):.1f} MB, exceeds "
+                    f"--max-input-mb={args.max_input_mb} (default tightened from "
+                    "2000.0; pass --max-input-mb 2000 to restore the previous behavior)"
+                )
+            else:
+                reason = (
+                    f"input exceeds --max-input-mb={args.max_input_mb} "
+                    f"({limit_bytes:,} bytes); it is not a regular file, and the CLI "
+                    f"stopped reading at {limit_bytes + 1:,} bytes"
+                )
+            print(
+                _refuse("E-INPUT-OVERSIZE", reason, input_name=_input_label(args.input)),
+                file=sys.stderr,
+            )
+            return EXIT_OVERSIZE
+        input_bytes = file_bytes
 
     # Resolve the log-label once so every stderr line this run emits
     # carries the same redacted filename prefix (per THREAT_MODEL.md §5).
@@ -1126,27 +2587,38 @@ def main(argv: list[str] | None = None) -> int:
     _label = _input_label(args.input)
     _prefix = _line_prefix(_label)
 
-    options = _build_options(args)
+    try:
+        options = _build_options(args, env_password)
+    except (OSError, UnicodeDecodeError) as exc:
+        cause = _os_error_cause(exc) if isinstance(exc, OSError) else "not UTF-8 text"
+        return _usage_error(
+            f"cannot read the password file {redact_filename(args.password_file)}: {cause}"
+        )
+    del env_password  # the value now lives only in options.password
 
     only_pages: set[int] | None = None
     if args.pages is not None:
         try:
             only_pages = _parse_pages_spec(args.pages)
-        except ValueError as e:
-            print(f"error: --pages {e}", file=sys.stderr)
-            return EXIT_USAGE
+        except ValueError:
+            # The text of the error holds the value: not printed.
+            return _usage_error(
+                "--pages is not valid (the value is not shown): give 1-indexed page "
+                "numbers and ranges lo-hi with lo <= hi, separated by commas, for "
+                f"example 1,3-5,10; at most {_MAX_PAGES_RANGE:,} pages",
+                _label,
+            )
         # Empty spec (e.g., --pages "" from env-var expansion) must be
         # treated as a usage error regardless of output format. Without
         # this shared guard, the PDF path used to fall through to
         # compress() → CompressError → EXIT_ENGINE_ERROR=30, while the
         # image-export path returned EXIT_USAGE=40. Unify.
         if not only_pages:
-            print(
-                "error: --pages parsed to an empty set (no pages "
-                "selected); provide at least one 1-indexed page number",
-                file=sys.stderr,
+            return _usage_error(
+                "--pages parsed to an empty set (no pages selected); provide at "
+                "least one 1-indexed page number",
+                _label,
             )
-            return EXIT_USAGE
 
     # Resolve output format. --output-format wins; otherwise infer from
     # the output file extension; default to pdf.
@@ -1188,7 +2660,19 @@ def main(argv: list[str] | None = None) -> int:
 
     # Image-export mode bypasses the MRC pipeline entirely.
     if resolved_format in {"jpeg", "png", "webp"}:
-        return _run_image_export(args, input_bytes, only_pages, resolved_format)
+        return _run_image_export(args, input_bytes, only_pages, resolved_format, options)
+
+    # The sidecar name and the .partial sibling of -o are known now, before
+    # compress() spends any time: refuse a run that would write over the
+    # input through one of them (security review E12). The chunk names
+    # depend on the chunk count and are checked after the split, before the
+    # first write.
+    if str(args.output) != "-":
+        clash = _refuse_if_derived_is_input(
+            args.input, [_sidecar_path(args.output)], explicit=args.output
+        )
+        if clash is not None:
+            return clash
 
     # Progress: tqdm bar for the per-page phase + plain stderr lines for
     # the triage/merge/verify milestones. All output goes to stderr so that
@@ -1249,6 +2733,9 @@ def main(argv: list[str] | None = None) -> int:
         elif event.phase in {"merge_complete", "triage"}:
             print(f"{_prefix} {event.message}", file=sys.stderr, flush=True)
 
+    # The start of the run: the proofs of the chunk phase end at this time
+    # plus --total-timeout-seconds (_chunk_prover).
+    _run_started = time.monotonic()
     try:
         try:
             output_bytes, report = compress(
@@ -1258,109 +2745,28 @@ def main(argv: list[str] | None = None) -> int:
                 only_pages=only_pages,
                 correlation_id=_run_correlation_id,
             )
-        except EncryptedPDFError as e:
-            print(
-                _refuse(
-                    "E-INPUT-ENCRYPTED", f"encrypted without password ({e})", input_name=_label
-                ),
-                file=sys.stderr,
-            )
-            return EXIT_ENCRYPTED
-        except CertifiedSignatureError as e:
-            print(
-                _refuse("E-INPUT-CERTIFIED", f"certifying signature ({e})", input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_CERTIFIED_SIG
-        except SignedPDFError as e:
-            print(
-                _refuse("E-INPUT-SIGNED", f"signed PDF ({e})", input_name=_label), file=sys.stderr
-            )
-            return EXIT_SIGNED
-        except OversizeError as e:
-            print(
-                _refuse("E-INPUT-OVERSIZE", f"oversize ({e})", input_name=_label), file=sys.stderr
-            )
-            return EXIT_OVERSIZE
-        except DecompressionBombError as e:
-            print(
-                _refuse(
-                    "E-INPUT-DECOMPRESSION-BOMB", f"decompression bomb ({e})", input_name=_label
-                ),
-                file=sys.stderr,
-            )
-            return EXIT_DECOMPRESSION_BOMB
-        except CorruptPDFError as e:
-            print(
-                _refuse("E-INPUT-CORRUPT", f"corrupt PDF ({e})", input_name=_label), file=sys.stderr
-            )
-            return EXIT_CORRUPT
-        except MaliciousPDFError as e:
-            print(
-                _refuse("E-INPUT-MALICIOUS", f"malicious PDF ({e})", input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_MALICIOUS
-        except ContentDriftError as e:
-            print(
-                _warn_error("E-VERIFIER-FAIL", f"aborted: content drift ({e})", input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_VERIFIER_FAIL
-        except HostResourceError as e:
-            print(
-                _refuse(
-                    "E-HOST-RESOURCE",
-                    f"insufficient host memory for the requested workers ({e})",
-                    input_name=_label,
-                ),
-                file=sys.stderr,
-            )
-            return EXIT_HOST_RESOURCE
-        except MemoryCapExceededError as e:
-            print(
-                _refuse(
-                    "E-MEM-CAP",
-                    f"worker memory cap exceeded ({e})",
-                    input_name=_label,
-                ),
-                file=sys.stderr,
-            )
-            return EXIT_MEM_CAP
-        # Timeouts — subclasses of CompressError; catch BEFORE the generic
-        # handler so they carry stable codes (exit code is EXIT_ENGINE_ERROR
-        # since timeouts aren't a separate code in the SPEC §2.2 table).
-        except OcrTimeoutError as e:
-            print(
-                _warn_error("E-OCR-TIMEOUT", f"OCR subprocess timed out ({e})", input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_ENGINE_ERROR
-        except PerPageTimeoutError as e:
-            print(
-                _warn_error("E-TIMEOUT-PER-PAGE", f"per-page timeout ({e})", input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_ENGINE_ERROR
-        except TotalTimeoutError as e:
-            print(
-                _warn_error(
-                    "E-TIMEOUT-TOTAL", f"total wall-clock timeout ({e})", input_name=_label
-                ),
-                file=sys.stderr,
-            )
-            return EXIT_ENGINE_ERROR
         except CompressError as e:
-            print(
-                _warn_error("E-ENGINE-ERROR", str(e), input_name=_label),
-                file=sys.stderr,
-            )
-            return EXIT_ENGINE_ERROR
+            # Close the page bar first, so the error is a line of its own.
+            if _bar is not None:
+                _bar.close()
+                _bar = None
+            return _engine_error_exit(e, _label)
+        except OptionConflictError as e:
+            # An option conflict that compress() finds only after the
+            # triage (a page selection on a signed document whose signature
+            # the options keep): a usage error, like the other conflicts.
+            # Any other ValueError from the engine is a fault: the last
+            # handler of main() reports it.
+            if _bar is not None:
+                _bar.close()
+                _bar = None
+            return _usage_error(str(e), _label)
     finally:
         if _bar is not None:
             _bar.close()
 
     # Write output — possibly as multiple chunked files if --max-output-mb set.
+    written_files: list[_ChunkFile] | None = None
     if str(args.output) == "-":
         # Stdout: can't split; always write the merged bytes.
         if args.max_output_mb is not None and len(output_bytes) > args.max_output_mb * 1024 * 1024:
@@ -1372,174 +2778,83 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 file=sys.stderr,
             )
-        sys.stdout.buffer.write(output_bytes)
+        stdout_exc = _write_stdout(output_bytes)
+        if stdout_exc is not None:
+            return _output_write_failed(stdout_exc, None, _label, what="the output")
     else:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        if args.max_output_mb is None:
-            _atomic_write_bytes(args.output, output_bytes)
-        else:
-            max_bytes = int(args.max_output_mb * 1024 * 1024)
-            chunks = split_pdf_by_size(output_bytes, max_bytes=max_bytes)
-            if len(chunks) == 1:
-                _atomic_write_bytes(args.output, chunks[0])
-                # Oversize check even on the single-chunk path. This
-                # happens when the splitter can't go below the cap
-                # (e.g., a single page is already larger than max_bytes)
-                # — same condition the multi-chunk branch warns about.
-                if len(chunks[0]) > max_bytes and not args.quiet:
-                    print(
-                        _warn(
-                            "W-SINGLE-CHUNK-OVERSIZE",
-                            f"output exceeds --max-output-mb cap "
-                            f"({len(chunks[0]) / (1024 * 1024):.2f} MB > "
-                            f"{args.max_output_mb:.3f} MB). Single-page "
-                            "PDFs cannot be split further; the oversize "
-                            "output was retained.",
-                            input_name=_label,
-                        ),
-                        file=sys.stderr,
-                    )
-            else:
-                base = args.output.stem
-                ext = args.output.suffix
-                parent = args.output.parent
+        # The input is not needed any more: the chunk phase holds only the
+        # merged output and one chunk at a time.
+        del input_bytes
+        rc_write, outcome = _write_pdf_files(
+            args, options, output_bytes, report, _label, started=_run_started
+        )
+        if outcome is None:
+            return rc_write if rc_write is not None else EXIT_ENGINE_ERROR
+        del output_bytes
+        report = _report_for_files(report, outcome)
+        written_files = outcome.files
 
-                # Pad width scales with chunk count so 1200-chunk jobs
-                # produce {base}_0001{ext} ... {base}_1200{ext} rather
-                # than a mix of 3- and 4-digit names that sort-lex wrong.
-                chunk_pad_w = max(3, len(str(len(chunks))))
-
-                # Detect stale chunks from prior runs that will not be
-                # overwritten because our new chunk count is smaller.
-                # Matches {base}_NN+{ext} with numeric index > len(chunks).
-                # Allow 3+ digits dynamically so a previous 1200-chunk
-                # run's _0150 file is still detected as stale by a
-                # subsequent 50-chunk run.
-                chunk_re = re.compile(
-                    rf"^{re.escape(base)}_(\d{{3,}}){re.escape(ext)}$",
-                )
-                stale: list[Path] = []
-                if parent.exists():
-                    for existing in parent.iterdir():
-                        m = chunk_re.match(existing.name)
-                        if m is not None and int(m.group(1)) > len(chunks):
-                            stale.append(existing)
-
-                written_paths: list[Path] = []
-                try:
-                    for idx, chunk in enumerate(chunks, start=1):
-                        p = parent / f"{base}_{idx:0{chunk_pad_w}d}{ext}"
-                        _atomic_write_bytes(p, chunk)
-                        written_paths.append(p)
-                except OSError as exc:
-                    # Disk full / permission / path errors mid-write.
-                    # Orphan whatever shards hit disk before the failure;
-                    # tell the operator explicitly rather than leaving a
-                    # raw OSError traceback.
-                    print(
-                        _warn_error(
-                            "W-CHUNK-WRITE-PARTIAL-FAILURE",
-                            f"chunk write failed after "
-                            f"{len(written_paths)}/{len(chunks)} chunks: {exc}",
-                            input_name=_label,
-                        ),
-                        file=sys.stderr,
-                    )
-                    if written_paths:
-                        print(
-                            f"{_prefix} wrote these before failure: "
-                            f"{[p.name for p in written_paths]}",
-                            file=sys.stderr,
-                        )
-                    return EXIT_ENGINE_ERROR
-                oversize = [p for p in written_paths if p.stat().st_size > max_bytes]
-                if not args.quiet:
-                    print(
-                        f"{_prefix} wrote {len(chunks)} chunks "
-                        f"({args.max_output_mb:.1f} MB cap); "
-                        f"sizes: {[f'{p.stat().st_size / (1024 * 1024):.2f} MB' for p in written_paths]}",
-                        file=sys.stderr,
-                    )
-                    if oversize:
-                        print(
-                            _warn(
-                                "W-CHUNKS-EXCEED-CAP",
-                                f"{len(oversize)} chunk(s) exceed the cap "
-                                "because they contain a single oversize "
-                                f"page: {[p.name for p in oversize]}",
-                                input_name=_label,
-                            ),
-                            file=sys.stderr,
-                        )
-                # W-STALE-CHUNK-FILES deliberately OUTSIDE the `not args.quiet`
-                # guard. Stale chunks are a correctness hazard: downstream
-                # batch jobs glob `{base}_*.pdf` and silently ingest chunks
-                # from a prior run whose index is higher than the current
-                # chunk count. Cron jobs typically run with --quiet, so a
-                # quiet-suppressed stale warning would hide exactly the case
-                # it matters for. SPEC.md §8.5.1 documents this exception.
-                if stale:
-                    stale_names = sorted(p.name for p in stale)
-                    print(
-                        _warn(
-                            "W-STALE-CHUNK-FILES",
-                            f"{len(stale)} stale chunk file(s) from a "
-                            f"previous run remain in {parent}: "
-                            f"{stale_names}. Remove them manually if "
-                            "they no longer belong to this output.",
-                            input_name=_label,
-                        ),
-                        file=sys.stderr,
-                    )
-
-    # Correlation sidecar (Wave 5 / C3). Emits {output_stem}_correlation.json
-    # alongside the output whenever output is a file. Maps the run's
-    # correlation_id to the input SHA-256 so an on-call can:
-    #   1. grep the batch log for `corr=<id>` to find the stderr slice
-    #   2. open {output}_correlation.json to get the input_sha256
-    #   3. cross-reference with the user's separate input-sha mapping
-    #      to identify the original filename (filenames stay redacted
-    #      per THREAT_MODEL.md §5).
-    # See docs/TROUBLESHOOTING.md for the full recovery playbook.
-    if str(args.output) != "-":
-        _write_correlation_sidecar(args.output, report, _run_correlation_id)
+        # Correlation sidecar (Wave 5 / C3). Emits {output_stem}_correlation.json
+        # alongside the output whenever output is a file. Maps the run's
+        # correlation_id to the input SHA-256 so an on-call can:
+        #   1. grep the batch log for `corr=<id>` to find the stderr slice
+        #   2. open {output}_correlation.json to get the input_sha256
+        #   3. cross-reference with the user's separate input-sha mapping
+        #      to identify the original filename (filenames stay redacted
+        #      per THREAT_MODEL.md §5).
+        # See docs/TROUBLESHOOTING.md for the full recovery playbook.
+        _write_correlation_sidecar(
+            args.output,
+            report,
+            _run_correlation_id,
+            started_at=started_at,
+            written=[f.path for f in outcome.files],
+            split=outcome.split,
+        )
 
     # Verifier-status banner. Default skip_verify=True is a UX trap:
     # users see a clean text report and assume the output was content-
     # checked against the input. Surface verifier.status explicitly on
-    # stderr when it's not a clean pass. --quiet suppresses the banner
-    # along with the rest of the progress chrome.
-    if not args.quiet:
-        v_status = report.verifier.status
-        if v_status == "skipped":
-            print(
-                _warn(
-                    "W-VERIFIER-SKIPPED",
-                    "content-preservation verifier was SKIPPED (default). "
-                    "Output was NOT content-checked against input. "
-                    "Use --verify to enable.",
-                    input_name=_label,
-                ),
-                file=sys.stderr,
-            )
-        elif v_status == "fail":
-            print(
-                _warn(
-                    "W-VERIFIER-FAILED",
-                    "content-preservation verifier FAILED on "
-                    f"{len(report.verifier.failing_pages)} page(s)",
-                    input_name=_label,
-                ),
-                file=sys.stderr,
-            )
+    # stderr when it's not a clean pass. --quiet suppresses the skip
+    # banner along with the rest of the progress chrome; it does not
+    # suppress W-VERIFIER-FAILED, the only sign that the verifier refused
+    # the output that --accept-drift kept.
+    v_status = report.verifier.status
+    if v_status == "skipped" and not args.quiet:
+        print(
+            _warn(
+                "W-VERIFIER-SKIPPED",
+                "content-preservation verifier was SKIPPED (default). "
+                "Output was NOT content-checked against input. "
+                "Use --verify to enable.",
+                input_name=_label,
+            ),
+            file=sys.stderr,
+        )
+    elif v_status == "fail":
+        print(
+            _warn(
+                "W-VERIFIER-FAILED",
+                "content-preservation verifier FAILED on "
+                f"{len(report.verifier.failing_pages)} page(s); --accept-drift kept the output",
+                input_name=_label,
+            ),
+            file=sys.stderr,
+        )
 
     if not args.quiet and args.report != "none":
-        line = _format_report(report, args.report)
+        line = _format_report(report, args.report, written_files)
         if line:
             # JSON reports go to stdout only when output was a file; when
             # output is stdout, report goes to stderr to avoid mixing.
-            stream = sys.stderr if str(args.output) == "-" else sys.stdout
-            print(line, file=stream)
+            if str(args.output) == "-":
+                print(line, file=sys.stderr)
+            else:
+                stdout_exc = _write_stdout(line + "\n")
+                if stdout_exc is not None:
+                    # The output files are complete; the report the caller
+                    # asked for did not arrive, so the run is not "ok".
+                    return _output_write_failed(stdout_exc, None, _label, what="the report")
 
     return EXIT_OK
 
