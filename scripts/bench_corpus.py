@@ -149,7 +149,7 @@ CORPUS_CACHE_DIR = ROOT / "tests" / "corpus" / "_cache"
 JSON_SCHEMA_VERSION = 1
 DEFAULT_SAMPLE_PAGES = 12
 DEFAULT_RENDER_DPI = 150.0
-OCR_MAX_WORKERS = 4
+OCR_MAX_WORKERS = 3
 OCR_TIMEOUT_SECONDS = 120.0
 FORM_DEPTH_CENSUS = 1
 FULL_PAGE_AREA_FRACTION = 0.95
@@ -1573,8 +1573,9 @@ def run(argv: Sequence[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR09
                 scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="hpdf-local-"))
                 h2h.cache_dir = Path(scratch)
             resources.callback(h2h.close)
+        ocr_workers = max(1, min(options.max_workers or OCR_MAX_WORKERS, OCR_MAX_WORKERS))
         pool = (
-            resources.enter_context(ThreadPoolExecutor(max_workers=OCR_MAX_WORKERS))
+            resources.enter_context(ThreadPoolExecutor(max_workers=ocr_workers))
             if ocr_enabled
             else None
         )
