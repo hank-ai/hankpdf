@@ -37,13 +37,13 @@ Pillow provides the default JPEG implementation. Exact Indexed colour can repres
 
 ### 3.4 Reader matrix
 
-On December 13, 2026, all 115 synthetic page variants passed the three reader checks. The catalog contained 68 composed pages and 47 in-place variants. Each in-place case also supplied its original page for comparison. The native and browser runs generated the same 162 PDFs. After the JPEG search and rendering checks changed, a fresh build at `9cbf20c` matched both previously scored builds by SHA-256 for all 162 PDFs and all 115 reference PNGs. The catalog and expected page sizes also matched.
+On December 13, 2026, all 115 synthetic page variants passed the three reader checks. The catalog contained 68 composed pages and 47 in-place variants. Each in-place case also supplied its original page for comparison. The release engine at `27abff6` generated 162 PDFs and 115 reference PNGs with the updated synthetic RGB JPEG inputs. Of these, 156 PDFs and 113 reference PNGs matched the previous native and browser runs by SHA-256. We repeated the native checks for every changed variant and for the paired bare and Flate-wrapped RGB 4:4:4 JPEGs with baseline and progressive scans. The six rerun variants all passed. One hosted pdf.js run rendered all 162 files on the same viewer build.
 
 | Reader | Version tested | Result |
 |---|---|---|
 | PDFium | 149.0.7802.0 via pypdfium2 5.7.1 | 115/115 variants met the reference-image checks. |
 | Quartz | PDFKit on macOS 27.2.1, build 26B131 | 115/115 met the reference and PDFium checks. The 94 variants with applicable geometry also passed the `sips` comparison. |
-| pdf.js | Mozilla-hosted 7.0.430, build `2231167e0`, in headless Chrome 158.0.8127.108 | 115/115 passed. All 162 files rendered. The warning-capture control registered messages, and the catalog produced zero console warnings or errors. |
+| pdf.js | Mozilla-hosted 7.0.435, build `d141fc19c`, in headless Chrome 158.0.8127.108 | 115/115 passed. All 162 files rendered. The warning-capture control registered messages, and the catalog produced zero console warnings or errors. |
 | Adobe Acrobat | Pending | [Acrobat validation tracking](https://github.com/hank-ai/hankpdf/issues/70) |
 
 Scores use the lowest SSIM across the red, green and blue channels. The base full-page floor is 0.95. Where the readers already differ on the input, the applicable comparison uses the measured baseline and a 0.02 allowance. For the image region of each in-place variant, the difference between the two readers' measured losses must be at most 0.02. [Reader tools and commands](../scripts/README.md).
@@ -128,8 +128,8 @@ The PDFium column compares its render with the reference image. The Quartz and p
 | `inplace-jpeg-requantised-grey-progressive-dct-rot0` | 0.9996 | 0.9993 | 0.9990 (0.9500) | Pass |
 | `inplace-jpeg-requantised-grey-progressive-flatedct-rot0` | 0.9922 | 0.9991 | 0.9991 (0.9500) | Pass |
 | `inplace-jpeg-requantised-rgb420-baseline-flatedct-rot0` | 0.9997 | 0.9992 | 0.9990 (0.9500) | Pass |
-| `inplace-jpeg-requantised-rgb420-progressive-dct-rot0` | 0.9810 | 0.9987 | 0.9985 (0.9500) | Pass |
-| `inplace-jpeg-requantised-rgb420-progressive-flatedct-rot0` | 0.9981 | 0.9991 | 0.9988 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb420-progressive-dct-rot0` | 0.9797 | 0.9985 | 0.9984 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb420-progressive-flatedct-rot0` | 0.9979 | 0.9990 | 0.9988 (0.9500) | Pass |
 | `inplace-jpeg-requantised-rgb444-baseline-dct-rot0` | 0.9999 | 0.9993 | 0.9990 (0.9500) | Pass |
 | `inplace-jpeg-requantised-rgb444-baseline-flatedct-rot0` | 0.9985 | 0.9993 | 0.9990 (0.9500) | Pass |
 | `inplace-jpeg-requantised-rgb444-progressive-dct-rot0` | 0.9995 | 0.9993 | 0.9990 (0.9500) | Pass |
