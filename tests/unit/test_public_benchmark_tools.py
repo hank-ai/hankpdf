@@ -71,3 +71,15 @@ def test_quality_delta_survives_a_change_in_filename_redaction() -> None:
 
     result = compare_metrics(report("new display label", 0.75), report("older display label", 0.5))
     assert result["ssim_delta"] == 0.25
+
+
+def test_archived_digit_totals_require_the_same_scored_pages() -> None:
+    def report(index: int) -> dict:
+        return {
+            "metrics": {"digit_agreement": 1.0},
+            "file_results": [
+                {"label": "sample", "pages": [{"index": index, "quality": {"ssim": 1.0}}]}
+            ],
+        }
+
+    assert compare_metrics(report(0), report(1))["digit_agreement_delta"] is None

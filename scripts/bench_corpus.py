@@ -1372,7 +1372,12 @@ def compare_metrics(current: dict[str, Any], baseline: dict[str, Any] | None) ->
     cur_agreement = _pages_digit_agreement(cur_pages[k]["quality"] for k in quality_keys)
     base_agreement = _pages_digit_agreement(base_pages[k]["quality"] for k in quality_keys)
     if base_agreement is None:
-        cur_agreement, base_agreement = cm.get("digit_agreement"), bm.get("digit_agreement")
+        # Legacy reports kept the digit score only at set level. It is
+        # comparable only when both sets scored the same source pages.
+        current_quality = {k for k, page in cur_pages.items() if "quality" in page}
+        baseline_quality = {k for k, page in base_pages.items() if "quality" in page}
+        if current_quality and current_quality == baseline_quality:
+            cur_agreement, base_agreement = cm.get("digit_agreement"), bm.get("digit_agreement")
     agreement_delta = None
     if cur_agreement is not None and base_agreement is not None:
         agreement_delta = cur_agreement - base_agreement
