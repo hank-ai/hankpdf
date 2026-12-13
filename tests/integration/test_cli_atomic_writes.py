@@ -13,7 +13,6 @@ remain.
 
 from __future__ import annotations
 
-import os
 import pathlib
 
 import pikepdf
@@ -28,65 +27,29 @@ def _install_flaky_partial_writer(
     fail_after_n: int,
     msg: str,
 ) -> None:
-    """Make every ``.partial`` write inside ``tmp_path`` raise ``OSError``
-    once ``calls >= fail_after_n``. Covers both POSIX (``os.write`` via
-    ``os.open``) and Windows (``Path.write_bytes``) paths through
-    ``_atomic_write_bytes``.
-    """
-    real_os_open = os.open
-    real_os_write = os.write
-    real_path_write = pathlib.Path.write_bytes
-    calls = {"n": 0}
-    fd_to_partial: dict[int, pathlib.Path] = {}
+    """Inject a storage failure while the atomic writer still owns the partial file."""
+    from hankpdf.utils import atomic
 
-    def fake_os_open(path, flags, mode=0o777, *, dir_fd=None):  # type: ignore[no-untyped-def]
-        fd = real_os_open(path, flags, mode, dir_fd=dir_fd)
-        try:
-            p = pathlib.Path(str(path))
-            if p.parent == tmp_path and p.suffix == ".partial":
-                fd_to_partial[fd] = p
-        except (OSError, ValueError):
-            pass
-        return fd
+    original = atomic._check_size
+    attempts = 0
 
-    def fake_os_write(fd: int, data: bytes) -> int:
-        if fd in fd_to_partial:
-            calls["n"] += 1
-            if calls["n"] >= fail_after_n:
+    def check(fd, partial, expected):
+        nonlocal attempts
+        if partial.parent == tmp_path:
+            attempts += 1
+            if attempts == fail_after_n:
                 raise OSError(msg)
-        return real_os_write(fd, data)
+        return original(fd, partial, expected)
 
-    def fake_path_write(self: pathlib.Path, data: bytes) -> int:
-        if self.parent == tmp_path and self.suffix == ".partial":
-            calls["n"] += 1
-            if calls["n"] >= fail_after_n:
-                raise OSError(msg)
-        return real_path_write(self, data)
-
-    monkeypatch.setattr(os, "open", fake_os_open)
-    monkeypatch.setattr(os, "write", fake_os_write)
-    monkeypatch.setattr(pathlib.Path, "write_bytes", fake_path_write)
+    monkeypatch.setattr(atomic, "_check_size", check)
 
 
 def _make_pdf_with_payload(tmp_path, n: int = 3):  # type: ignore[no-untyped-def]
-    pdf = pikepdf.new()
-    for _ in range(n):
-        page = pdf.add_blank_page(page_size=(612, 792))
-        img = pdf.make_stream(
-            b"\x00" * 2048,
-            Type=pikepdf.Name.XObject,
-            Subtype=pikepdf.Name.Image,
-            Width=10,
-            Height=10,
-            BitsPerComponent=8,
-            ColorSpace=pikepdf.Name.DeviceRGB,
-            Filter=pikepdf.Name.FlateDecode,
-        )
-        page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=img))
-        page.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n")
-    p = tmp_path / "in.pdf"
-    pdf.save(p)
-    return p
+    from tests.product_fixtures import native_document
+
+    path = tmp_path / "in.pdf"
+    path.write_bytes(native_document(n))
+    return path
 
 
 @pytest.mark.integration
@@ -111,26 +74,19 @@ def test_chunk_write_failure_leaves_no_partial_final_file(
             "-o",
             str(out_path),
             "--max-output-mb",
-            "0.005",
+            "0.0005",
             "--accept-drift",
             "--min-ratio",
             "0",
         ]
     )
     # We forced an OSError → CLI returns EXIT_ENGINE_ERROR.
-    assert rc != 0, f"expected non-zero rc on synthetic OSError; got {rc}"
+    assert rc == 30
 
-    # Invariant: any smol_*.pdf final-named file that exists must be
-    # a COMPLETE chunk. Truncated partials live under `.partial`.
-    final_files = sorted(tmp_path.glob("smol_*.pdf"))
-    for p in final_files:
-        assert p.stat().st_size > 0, f"final-named file {p} is empty — atomic invariant violated"
-    # No {base}_NNN.pdf file for the chunk that failed should exist at
-    # its final name (atomic replace wasn't reached).
-    # The atomic helper's .partial file may or may not remain on disk
-    # depending on how mid-write the failure happened — that's fine, it's
-    # clearly tagged so automation can skip it. Final-named files must
-    # all be complete, which we asserted above.
+    assert sorted(path.name for path in tmp_path.glob("smol_*.pdf")) == ["smol_001.pdf"]
+    assert not list(tmp_path.glob("*.partial"))
+    with pikepdf.open(tmp_path / "smol_001.pdf") as first:
+        assert len(first.pages) == 1
 
 
 @pytest.mark.integration
@@ -148,19 +104,12 @@ def test_image_export_partial_write_is_atomic(
     )
 
     # Force multi-page so the helper is hit multiple times.
-    with pytest.raises(OSError, match=r"disk-full"):
-        main(
-            [
-                str(in_path),
-                "-o",
-                str(out_path),
-                "--output-format",
-                "jpeg",
-                "--image-dpi",
-                "72",
-            ]
-        )
+    rc = main([str(in_path), "-o", str(out_path), "--output-format", "jpeg", "--image-dpi", "72"])
+    assert rc == 30
+    assert sorted(path.name for path in tmp_path.glob("page_*.jpg")) == ["page_001.jpg"]
+    assert not list(tmp_path.glob("*.partial"))
 
-    final_files = sorted(tmp_path.glob("page_*.jpg"))
-    for p in final_files:
-        assert p.stat().st_size > 0, f"final-named image {p} is empty — atomic invariant violated"
+    from PIL import Image
+
+    with Image.open(tmp_path / "page_001.jpg") as first:
+        first.verify()

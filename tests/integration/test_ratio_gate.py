@@ -45,6 +45,25 @@ def _wrap_raster_as_pdf_bytes(
     return out.getvalue()
 
 
+def _colour_photo(*, patterned_colour: bool = False) -> Image.Image:
+    """A continuous-tone print with a white border and fine colour variation."""
+    import numpy as np
+
+    from scripts.generate_corpus.make_compression_classes import _photo_texture
+
+    grey = _photo_texture(1175, 1550, seed=232) * 0.7
+    grain = np.random.default_rng(678).normal(0, 24, size=grey.shape)
+    if patterned_colour:
+        # Dyed paper retains visible colour variation after JPEG chroma subsampling.
+        pigments = np.random.default_rng(492).integers(0, 256, size=(260, 195), dtype=np.uint8)
+        tint = Image.fromarray(pigments).resize((1175, 1550), Image.Resampling.BICUBIC)
+        grain += (np.asarray(tint, dtype=np.float32) - 128) * 0.65
+    rgb = np.stack([grey + grain, grey - 0.315 * grain, grey - grain], axis=-1)
+    paper = Image.new("RGB", (1275, 1650), "white")
+    paper.paste(Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)), (50, 50))
+    return paper
+
+
 def _text_only_fixture() -> bytes:
     """8.5x11 inch @ 300 DPI, black text on white — typical medical/legal doc.
 
@@ -90,18 +109,15 @@ def test_text_only_page_hits_target_ratio() -> None:
     Pre-assert checks that _text_only_fixture() actually routes to TEXT_ONLY
     so the ratio assertion is meaningful.
     """
-    import numpy as np
 
     from hankpdf.engine.mask import build_mask
     from hankpdf.engine.rasterize import rasterize_page
-    from hankpdf.engine.strategy import PageStrategy, classify_page
+    from hankpdf.engine.strategy import PageStrategy, route_page
 
     pdf_in = _text_only_fixture()
     _raster = rasterize_page(pdf_in, page_index=0, dpi=150)
     _mask = build_mask(_raster)
-    _mask_arr = np.asarray(_mask.convert("1"), dtype=bool)
-    _coverage = float(_mask_arr.sum()) / max(1, _mask_arr.size)
-    _strategy = classify_page(_raster, mask_coverage_fraction=_coverage)
+    _strategy = route_page(_raster, mask=_mask, render_dpi=150, bg_dpi=100).strategy
     assert _strategy == PageStrategy.TEXT_ONLY, (
         f"_text_only_fixture() routed to {_strategy!r} instead of TEXT_ONLY. "
         "Fix the fixture (e.g., anti-aliasing adding color pixels above the "
@@ -121,18 +137,19 @@ def test_text_only_page_hits_target_ratio() -> None:
 @pytest.mark.integration
 def test_force_monochrome_applies_to_photo_only_pages_too() -> None:
     """A page classified PHOTO_ONLY must encode as grayscale when force_monochrome=True."""
-    import numpy as np
-
-    arr = np.zeros((2550, 3300, 3), dtype=np.uint8)
-    arr[..., 0] = np.linspace(100, 255, 3300, dtype=np.uint8)[None, :]
-    arr[..., 2] = np.linspace(255, 100, 3300, dtype=np.uint8)[None, :]
-    img = Image.fromarray(arr)
-    pdf_in = _wrap_raster_as_pdf_bytes(img)
+    pdf_in = _wrap_raster_as_pdf_bytes(_colour_photo(patterned_colour=True))
 
     from hankpdf import CompressOptions
 
-    _, default_report = compress(pdf_in)
-    _, mono_report = compress(pdf_in, options=CompressOptions(force_monochrome=True))
+    _, default_report = compress(
+        pdf_in, options=CompressOptions(strip_text_layer=True, min_ratio=0, jpeg_encoder="pillow")
+    )
+    _, mono_report = compress(
+        pdf_in,
+        options=CompressOptions(
+            strip_text_layer=True, min_ratio=0, force_monochrome=True, jpeg_encoder="pillow"
+        ),
+    )
 
     assert mono_report.output_bytes < default_report.output_bytes * 0.85, (
         f"force_monochrome must reduce photo-only size: "
@@ -210,7 +227,7 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
 
     from hankpdf.engine.mask import build_mask
     from hankpdf.engine.rasterize import rasterize_page
-    from hankpdf.engine.strategy import PageStrategy, classify_page
+    from hankpdf.engine.strategy import PageStrategy, route_page
 
     def _text_only_raster() -> Image.Image:
         img = Image.new("RGB", (2550, 3300), "white")
@@ -231,38 +248,19 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
             r += 1
         return img
 
-    def _photo_only_raster() -> Image.Image:
-        # All pixels bright (≥180) — no dark "ink" pixels, so mask_coverage ≈ 0 → PHOTO_ONLY
-        arr = np.full((2550, 3300, 3), 200, dtype=np.uint8)
-        arr[..., 0] = np.linspace(180, 255, 3300, dtype=np.uint8)[None, :]
-        arr[..., 2] = np.linspace(255, 180, 3300, dtype=np.uint8)[None, :]
-        return Image.fromarray(arr)
-
     def _mixed_raster() -> Image.Image:
-        # Solid medium-gray bg (no noise — noise causes garbage OCR) + a large
-        # dark rectangle to push mask_coverage > 5% and light_frac < 80%, which
-        # is what the classifier requires for MIXED.
-        img = Image.new("RGB", (2550, 3300), color=(150, 150, 150))
-        draw = ImageDraw.Draw(img)
-        # Dark ink band covering ~15% of the page — guarantees MIXED routing.
-        draw.rectangle((0, 1500, 2550, 2000), fill=(20, 20, 20))
-        try:
-            import pathlib as _pl
-
-            _fp = _pl.Path("tests/integration/_fixtures/LiberationMono-Regular.ttf")
-            font = (
-                ImageFont.truetype(str(_fp), 96)
-                if _fp.exists()
-                else ImageFont.truetype("LiberationMono-Regular.ttf", 96)
-            )
-        except OSError:
-            font = ImageFont.load_default(size=96)
-        for r in range(8):
-            draw.text((200, 200 + r * 140), f"MIXED LINE {r:02d}", fill="black", font=font)
+        # At its native 150 DPI this page needs a background layer behind the ink.
+        grey = np.tile(np.linspace(120, 240, 1275, dtype=np.uint8), (1650, 1))
+        img = Image.fromarray(grey).convert("RGB")
+        pen = ImageDraw.Draw(img)
+        pen.rectangle((0, 750, 1275, 1000), fill=(20, 20, 20))
+        font = ImageFont.load_default(size=48)
+        for row in range(8):
+            pen.text((100, 100 + row * 70), f"MIXED LINE {row:02d}", fill="black", font=font)
         return img
 
     pdf = pikepdf.new()
-    for raster_fn in (_text_only_raster, _photo_only_raster, _mixed_raster):
+    for raster_fn in (_text_only_raster, _colour_photo, _mixed_raster):
         img = raster_fn()
         pdf.add_blank_page(page_size=(612, 792))
         page = pdf.pages[-1]
@@ -287,9 +285,7 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
 
     def _route(page_idx: int) -> PageStrategy:
         raster = rasterize_page(pdf_in, page_index=page_idx, dpi=150)
-        mask_arr = np.asarray(build_mask(raster).convert("1"), dtype=bool)
-        cov = float(mask_arr.sum()) / max(1, mask_arr.size)
-        return classify_page(raster, mask_coverage_fraction=cov)
+        return route_page(raster, mask=build_mask(raster), render_dpi=150, bg_dpi=100).strategy
 
     assert _route(0) == PageStrategy.TEXT_ONLY, "Page 0 must be TEXT_ONLY"
     assert _route(1) == PageStrategy.PHOTO_ONLY, "Page 1 must be PHOTO_ONLY"
@@ -301,7 +297,7 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
     # high-contrast shapes. This test is about routing + merging, not quality.
     from hankpdf import CompressOptions
 
-    _, report = compress(pdf_in, options=CompressOptions(mode="fast"))
+    _, report = compress(pdf_in, options=CompressOptions(mode="fast", strip_text_layer=True))
     assert report.pages == 3
     assert report.status == "ok"
     assert report.strategy_distribution["text_only"] == 1
@@ -311,7 +307,7 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
     # only_pages=[1] must reduce the output to a single page (the TEXT_ONLY one).
     _, subset_report = compress(
         pdf_in,
-        options=CompressOptions(mode="fast"),
+        options=CompressOptions(mode="fast", strip_text_layer=True),
         only_pages={1},
     )
     assert subset_report.pages == 1
@@ -323,7 +319,7 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
     # only_pages=[1, 3] must produce a 2-page output.
     _, subset2_report = compress(
         pdf_in,
-        options=CompressOptions(mode="fast"),
+        options=CompressOptions(mode="fast", strip_text_layer=True),
         only_pages={1, 3},
     )
     assert subset2_report.pages == 2
@@ -332,10 +328,10 @@ def test_multi_page_mixed_strategies_merges_correctly() -> None:
 @pytest.mark.integration
 def test_compress_rejects_out_of_range_only_pages() -> None:
     """only_pages must validate against the actual page count."""
-    from hankpdf.exceptions import CompressError
+    from hankpdf.exceptions import OptionConflictError
 
     pdf_in = _text_only_fixture()  # 1 page
-    with pytest.raises(CompressError, match=r"out of range|only_pages"):
+    with pytest.raises(OptionConflictError, match=r"only_pages"):
         compress(pdf_in, only_pages={1, 99})
 
 
@@ -343,18 +339,8 @@ def test_compress_rejects_out_of_range_only_pages() -> None:
 
 
 def _photo_only_fixture() -> bytes:
-    """A photo-like page: no text, bright high-frequency content.
-
-    Pixels in [180, 255] keep mask_coverage ≈ 0 so the classifier routes to
-    PHOTO_ONLY. Random noise in this range still compresses poorly enough
-    (>3x ratio) to make the regression gate meaningful.
-    """
-    import numpy as np
-
-    rng = np.random.default_rng(seed=42)
-    arr = rng.integers(180, 256, size=(2550, 3300, 3), dtype=np.uint8)
-    img = Image.fromarray(arr)
-    return _wrap_raster_as_pdf_bytes(img)
+    """A colour photograph with a white margin and measurable source grain."""
+    return _wrap_raster_as_pdf_bytes(_colour_photo())
 
 
 def _photo_with_sharp_edges_fixture() -> bytes:
@@ -388,18 +374,15 @@ def test_photo_only_page_does_not_regress() -> None:
     Pre-asserts PHOTO_ONLY routing so the ratio assertion can't pass on a
     different strategy.
     """
-    import numpy as np
 
     from hankpdf.engine.mask import build_mask
     from hankpdf.engine.rasterize import rasterize_page
-    from hankpdf.engine.strategy import PageStrategy, classify_page
+    from hankpdf.engine.strategy import PageStrategy, route_page
 
     pdf_in = _photo_only_fixture()
     _raster = rasterize_page(pdf_in, page_index=0, dpi=150)
     _mask = build_mask(_raster)
-    _mask_arr = np.asarray(_mask.convert("1"), dtype=bool)
-    _coverage = float(_mask_arr.sum()) / max(1, _mask_arr.size)
-    _strategy = classify_page(_raster, mask_coverage_fraction=_coverage)
+    _strategy = route_page(_raster, mask=_mask, render_dpi=150, bg_dpi=100).strategy
     assert _strategy == PageStrategy.PHOTO_ONLY, (
         f"_photo_only_fixture() routed to {_strategy!r} instead of PHOTO_ONLY. "
         "Fix the fixture before the ratio assertion is meaningful."

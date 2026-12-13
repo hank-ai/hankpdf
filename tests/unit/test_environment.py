@@ -1,13 +1,11 @@
 """Unit tests for hankpdf._environment.
 
-These tests stub subprocess.Popen and shutil.which to exercise the version
-parsing and floor-comparison logic without depending on the host's
-installed Tesseract/qpdf/jbig2enc.
+The probes return controlled versions so the tests can run on any host.
 """
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from collections.abc import Iterator
 
 import pytest
 
@@ -23,26 +21,14 @@ from hankpdf._environment import (
 from hankpdf.exceptions import EnvironmentError as HankEnvError
 
 
-def _make_popen_factory(version_for):
-    """Return a fake Popen constructor producing stubbed processes.
-
-    ``version_for`` is a callable: cmd-list -> (stdout_str, returncode).
-    The stdout string is encoded to UTF-8 bytes because the real
-    ``_probe`` opens the subprocess in binary mode and decodes
-    explicitly.
-    """
-
-    def _factory(cmd, **_kw):
-        stdout, returncode = version_for(cmd)
-        stdout_b = stdout.encode("utf-8") if isinstance(stdout, str) else stdout
-        proc = MagicMock()
-        proc.communicate.return_value = (stdout_b, b"")
-        proc.returncode = returncode
-        proc.kill = MagicMock()
-        proc.wait = MagicMock()
-        return proc
-
-    return _factory
+@pytest.fixture(autouse=True)
+def isolated_report(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    get_environment_report.cache_clear()
+    monkeypatch.delenv("HANKPDF_SKIP_ENV_CHECK", raising=False)
+    monkeypatch.setattr("hankpdf._environment._probe", lambda tool, parse: (TESSERACT_FLOOR, None))
+    monkeypatch.setattr("hankpdf._environment._libqpdf_version", lambda: QPDF_FLOOR)
+    yield
+    get_environment_report.cache_clear()
 
 
 def test_parse_tesseract_version_handles_real_output() -> None:
@@ -62,17 +48,10 @@ def test_parse_qpdf_version_returns_none_on_garbage() -> None:
 def test_assert_environment_ready_raises_when_tesseract_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    get_environment_report.cache_clear()
-    monkeypatch.delenv("HANKPDF_SKIP_ENV_CHECK", raising=False)
     monkeypatch.setattr(
-        "shutil.which",
-        lambda tool: None if tool == "tesseract" else "/x",
+        "hankpdf._environment._probe",
+        lambda tool, parse: (None, "missing") if tool == "tesseract" else ("1.0", None),
     )
-
-    def _versions(cmd):
-        return f"{cmd[0]} version 99.0.0\n", 0
-
-    monkeypatch.setattr("subprocess.Popen", _make_popen_factory(_versions))
     with pytest.raises(HankEnvError) as excinfo:
         assert_environment_ready()
     failures = excinfo.value.failures
@@ -82,16 +61,7 @@ def test_assert_environment_ready_raises_when_tesseract_missing(
 def test_assert_environment_ready_raises_when_qpdf_below_floor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    get_environment_report.cache_clear()
-    monkeypatch.delenv("HANKPDF_SKIP_ENV_CHECK", raising=False)
-    monkeypatch.setattr("shutil.which", lambda _t: "/usr/bin/" + _t)
-
-    def _versions(cmd):
-        if cmd[0] == "qpdf":
-            return "qpdf version 11.3.0\n", 0
-        return f"{cmd[0]} version {TESSERACT_FLOOR}\n", 0
-
-    monkeypatch.setattr("subprocess.Popen", _make_popen_factory(_versions))
+    monkeypatch.setattr("hankpdf._environment._libqpdf_version", lambda: "11.3.0")
     with pytest.raises(HankEnvError) as excinfo:
         assert_environment_ready()
     qpdf_failure = next(f for f in excinfo.value.failures if f.component == "qpdf")
@@ -101,25 +71,15 @@ def test_assert_environment_ready_raises_when_qpdf_below_floor(
 
 
 def test_get_environment_report_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_environment_report.cache_clear()
-    monkeypatch.delenv("HANKPDF_SKIP_ENV_CHECK", raising=False)
-    calls = {"n": 0}
+    tools: list[str] = []
 
-    def _versions(cmd):
-        calls["n"] += 1
-        return "qpdf version 11.6.4\n", 0
+    def version_for(tool, parse):
+        tools.append(tool)
+        return TESSERACT_FLOOR, None
 
-    monkeypatch.setattr("shutil.which", lambda _t: "/usr/bin/" + _t)
-    monkeypatch.setattr("subprocess.Popen", _make_popen_factory(_versions))
-
-    a = get_environment_report()
-    b = get_environment_report()
-    assert a is b
-    # Exactly 3 subprocess.Popen calls expected: tesseract + qpdf + jbig2.
-    # Pillow OpenJPEG probe uses an in-process encode test (no subprocess).
-    assert calls["n"] == 3, (
-        f"expected 3 subprocess calls (tesseract, qpdf, jbig2); got {calls['n']}"
-    )
+    monkeypatch.setattr("hankpdf._environment._probe", version_for)
+    assert get_environment_report() is get_environment_report()
+    assert tools == ["tesseract", "jbig2"]
 
 
 def test_skip_env_check_via_envvar(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,118 @@
+"""Compression contracts for image placements, palette colours and shared page costs."""
+
+from __future__ import annotations
+
+import io
+import zlib
+
+import numpy as np
+import pikepdf
+from PIL import Image
+
+from hankpdf import CompressOptions, compress
+from tests.product_fixtures import text_and_pixels
+
+
+def _image(pdf: pikepdf.Pdf, picture: Image.Image, colorspace: pikepdf.Object) -> pikepdf.Object:
+    return pdf.make_stream(
+        zlib.compress(picture.tobytes()),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=picture.width,
+        Height=picture.height,
+        BitsPerComponent=8,
+        ColorSpace=colorspace,
+        Filter=pikepdf.Name.FlateDecode,
+    )
+
+
+def _place(pdf: pikepdf.Pdf, image: pikepdf.Object, width: int, *, caption: bool) -> None:
+    page = pdf.add_blank_page(page_size=(384, 288))
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Picture=image))
+    drawing = f"q {width} 0 0 {width * 2 / 3} 12 16 cm /Picture Do Q".encode()
+    if caption:
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica
+        )
+        page.Resources.Font = pikepdf.Dictionary(F1=font)
+        drawing += b" BT /F1 14 Tf 12 264 Td (Spring field guide) Tj ET"
+    page.Contents = pdf.make_stream(drawing)
+
+
+def _save(pdf: pikepdf.Pdf) -> bytes:
+    buffer = io.BytesIO()
+    pdf.save(buffer)
+    return buffer.getvalue()
+
+
+def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption() -> None:
+    rng = np.random.default_rng(12)
+    texture = rng.integers(0, 256, size=(40, 60, 3), dtype=np.uint8)
+    photo = Image.fromarray(texture).resize((1440, 960), Image.Resampling.BICUBIC)
+    with pikepdf.new() as pdf:
+        shared = _image(pdf, photo, pikepdf.Name.DeviceRGB)
+        _place(pdf, shared, 360, caption=True)
+        _place(pdf, shared, 72, caption=True)
+        source = _save(pdf)
+    result, report = compress(source, CompressOptions(inplace_target_dpi=150, max_workers=1))
+    assert report.images_replaced_in_place == 1
+    assert len(result) < len(source)
+    with pikepdf.open(io.BytesIO(result)) as output:
+        first, second = (page.Resources.XObject.Picture for page in output.pages)
+        assert first.objgen == second.objgen
+        # Five inches at 150 dpi. The thumbnail would get only the 512 px floor.
+        assert (int(first.Width), int(first.Height)) == (750, 500)
+        actual = np.asarray(pikepdf.PdfImage(first).as_pil_image().convert("RGB"), dtype=np.int16)
+    expected = np.asarray(photo.resize((750, 500), Image.Resampling.LANCZOS), dtype=np.int16)
+    assert np.abs(actual - expected).mean() < 5
+    assert text_and_pixels(result)[0].strip() == "Spring field guide"
+
+
+def test_compact_indexed_diagram_preserves_every_palette_sample() -> None:
+    y, x = np.indices((40, 60))
+    samples = ((x // 9 + y // 7) % 4).astype(np.uint8)
+    palette = bytes([255, 255, 255, 30, 55, 115, 221, 83, 54, 192, 184, 127])
+    colorspace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 3, palette])
+    with pikepdf.new() as pdf:
+        diagram = _image(pdf, Image.fromarray(samples), colorspace)
+        _place(pdf, diagram, 180, caption=True)
+        source = _save(pdf)
+    result, report = compress(source, CompressOptions(min_ratio=0, max_workers=1))
+    assert report.image_skip_reasons.get("indexed-colour-space") == 1
+    with pikepdf.open(io.BytesIO(result)) as output:
+        kept = output.pages[0].Resources.XObject.Picture
+        assert kept.read_bytes() == samples.tobytes()
+        assert bytes(kept.ColorSpace[3]) == palette
+    assert text_and_pixels(result) == text_and_pixels(source)
+
+
+def test_sharing_a_scan_changes_whether_rebuilding_the_page_saves_bytes() -> None:
+    from PIL import ImageDraw, ImageFont
+
+    paper = np.random.default_rng(14).integers(247, 255, size=(320, 480), dtype=np.uint8)
+    scan = Image.fromarray(paper)
+    pen = ImageDraw.Draw(scan)
+    font = ImageFont.load_default(size=24)
+    for row in range(6):
+        pen.text((16, 16 + row * 50), f"Fig {row + 1}  Spring field guide", font=font, fill=32)
+    lookup = bytes(c for gray in range(256) for c in (gray, gray, gray))
+    colorspace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 255, lookup])
+    with pikepdf.new() as pdf:
+        picture = _image(pdf, scan, colorspace)
+        _place(pdf, picture, 360, caption=False)
+        single = _save(pdf)
+        # The caption on the second page keeps its original drawing and image.
+        _place(pdf, picture, 360, caption=True)
+        shared = _save(pdf)
+    options = CompressOptions(min_ratio=0, max_workers=1)
+    single_result, single_report = compress(single, options)
+    assert single_report.candidate_wins.get("mrc") == 1
+    assert len(single_result) < len(single)
+
+    result, report = compress(shared, options)
+    assert report.pages_skipped_verbatim == (0, 1)
+    with pikepdf.open(io.BytesIO(result)) as output:
+        one, two = (page.Resources.XObject.Picture for page in output.pages)
+        assert one.objgen == two.objgen
+        assert one.read_bytes() == scan.tobytes()
+    assert text_and_pixels(result) == text_and_pixels(shared)

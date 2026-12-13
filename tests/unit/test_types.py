@@ -14,8 +14,8 @@ def test_compress_options_defaults() -> None:
     opts = CompressOptions()
     assert opts.engine == "mrc"
     assert opts.mode == "standard"
-    assert opts.target_bg_dpi == 150
-    assert opts.bg_chroma_subsampling == "4:4:4"
+    assert opts.target_bg_dpi is None
+    assert opts.bg_chroma_subsampling is None
     assert opts.legal_codec_profile is None
     assert opts.ocr is False  # opt-in: pass --ocr (or ocr=True) for a searchable layer
     assert opts.ocr_language == "eng"
@@ -103,7 +103,10 @@ def test_compress_report_construct() -> None:
     #   - CompressReport.pages_skipped_verbatim
     # v3 (Wave 5) added build_info + correlation_id.
     # v2 (Wave 3) added the "skipped" verifier status and kebab warnings.
-    assert report.schema_version == 5
+    assert report.schema_version == 6
+    assert report.candidate_wins == {}
+    assert report.images_replaced_in_place == 0
+    assert report.jpeg_layer_encoders == {"pillow": 0, "mozjpeg": 0}
     # The new v5 fields default to safe values when constructed directly.
     assert report.signature_state == "none"
     assert report.signature_invalidated is False
