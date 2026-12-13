@@ -37,7 +37,7 @@ Pillow provides the default JPEG implementation. Exact Indexed colour can repres
 
 ### 3.4 Reader matrix
 
-On December 13, 2026, all 115 synthetic page variants passed the three reader checks. The catalog contained 68 composed pages and 47 in-place variants. Each in-place case also supplied its original page for comparison. The independently generated sets of 162 PDFs were byte-identical across the native and browser runs.
+On December 13, 2026, all 115 synthetic page variants passed the three reader checks. The catalog contained 68 composed pages and 47 in-place variants. Each in-place case also supplied its original page for comparison. The native and browser runs generated the same 162 PDFs. After the JPEG search and rendering checks changed, a fresh build at `9cbf20c` matched both previously scored builds by SHA-256 for all 162 PDFs and all 115 reference PNGs. The catalog and expected page sizes also matched.
 
 | Reader | Version tested | Result |
 |---|---|---|
