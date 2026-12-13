@@ -37,7 +37,141 @@ Pillow provides the default JPEG implementation. Exact Indexed colour can repres
 
 ### 3.4 Reader matrix
 
-The variant catalog describes page structures the engine can emit. Synthetic fixtures exercise lossless masks, colour images, palettes, soft masks, text overlays, page rotation and crop geometry. The tests render fixtures and compare the pixels with an expected image. PDFium is the portable renderer. macOS also supports Quartz checks; a separate loopback browser walk exercises pdf.js. None of those checks establishes compatibility with Acrobat or an untested reader. See [the reader tools](../scripts/README.md).
+On December 13, 2026, all 115 synthetic page variants passed the three reader checks. The catalog contained 68 composed pages and 47 in-place variants. Each in-place case also supplied its original page for comparison. The independently generated sets of 162 PDFs were byte-identical across the native and browser runs.
+
+| Reader | Version tested | Result |
+|---|---|---|
+| PDFium | 149.0.7802.0 via pypdfium2 5.7.1 | 115/115 variants met the reference-image checks. |
+| Quartz | PDFKit on macOS 27.2.1, build 26B131 | 115/115 met the reference and PDFium checks. The 94 variants with applicable geometry also passed the `sips` comparison. |
+| pdf.js | Mozilla-hosted 7.0.430, build `2231167e0`, in headless Chrome 158.0.8127.108 | 115/115 passed. All 162 files rendered. The warning-capture control registered messages, and the catalog produced zero console warnings or errors. |
+| Adobe Acrobat | Pending | [Acrobat validation tracking](https://github.com/hank-ai/hankpdf/issues/70) |
+
+Scores use the lowest SSIM across the red, green and blue channels. The base full-page floor is 0.95. Where the readers already differ on the input, the applicable comparison uses the measured baseline and a 0.02 allowance. For the image region of each in-place variant, the difference between the two readers' measured losses must be at most 0.02. [Reader tools and commands](../scripts/README.md).
+
+<details>
+<summary>Scores for all 115 catalog variants</summary>
+
+The PDFium column compares its render with the reference image. The Quartz and pdf.js columns compare each reader with PDFium. The pdf.js column also gives the applicable floor. The outcome includes the additional within-reader, input and image-region comparisons where applicable.
+
+| Variant | PDFium vs reference | Quartz vs PDFium | pdf.js vs PDFium (floor) | All checks |
+|---|---:|---:|---:|---|
+| `verbatim-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `blank-notext-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bgfull-jbig2-inksingle-notext-rot0` | 0.9927 | 0.9986 | 0.9966 (0.9500) | Pass |
+| `mixed-jpeg2000-rgb-bgfull-jbig2-inksingle-notext-rot0` | 0.9906 | 0.9970 | 0.9961 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inksingle-pic1-notext-rot0` | 0.9897 | 0.9981 | 0.9954 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg2000-rgb-bgfull-jbig2-inksingle-pic1-notext-rot0` | 0.9890 | 0.9969 | 0.9955 (0.9500) | Pass |
+| `photo_only-jpeg-rgb-notext-rot0` | 0.9623 | 0.9934 | 0.9884 (0.9500) | Pass |
+| `photo_only-jpeg2000-rgb-notext-rot0` | 0.9951 | 0.9941 | 0.9917 (0.9500) | Pass |
+| `text_and_pictures-jpeg-jbig2-inksingle-pic1-notext-rot0` | 0.9970 | 0.9994 | 0.9988 (0.9500) | Pass |
+| `text_and_pictures-jpeg2000-jbig2-inksingle-pic1-notext-rot0` | 0.9989 | 0.9996 | 0.9991 (0.9500) | Pass |
+| `text_only-jbig2-inksingle-notext-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bg1of2-jbig2-inksingle-notext-rot0` | 0.9767 | 0.9941 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bg1of3-jbig2-inksingle-notext-rot0` | 0.9718 | 0.9934 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-grey-bgfull-jbig2-inksingle-notext-rot0` | 0.9968 | 0.9991 | 0.9988 (0.9500) | Pass |
+| `mixed-jpeg-grey-bg1of2-jbig2-inksingle-notext-rot0` | 0.9944 | 0.9982 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-grey-bg1of3-jbig2-inksingle-notext-rot0` | 0.9932 | 0.9980 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg2000-rgb-bg1of2-jbig2-inksingle-notext-rot0` | 0.9855 | 0.9941 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg2000-rgb-bg1of3-jbig2-inksingle-notext-rot0` | 0.9824 | 0.9935 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg2000-grey-bgfull-jbig2-inksingle-notext-rot0` | 0.9962 | 0.9981 | 0.9982 (0.9500) | Pass |
+| `mixed-jpeg2000-grey-bg1of2-jbig2-inksingle-notext-rot0` | 0.9954 | 0.9978 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg2000-grey-bg1of3-jbig2-inksingle-notext-rot0` | 0.9947 | 0.9975 | 1.0000 (0.9500) | Pass |
+| `text_only-flate-inksingle-notext-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkcolour-notext-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-flate-inkcolour-notext-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot0` | 0.9958 | 0.9958 | 0.9958 (0.9500) | Pass |
+| `text_only-flate-inkstacked-notext-rot0` | 0.9958 | 0.9958 | 0.9958 (0.9500) | Pass |
+| `text_only-jbig2-inkcropped-notext-rot0` | 0.9995 | 0.9995 | 0.9995 (0.9500) | Pass |
+| `text_only-flate-inkcropped-notext-rot0` | 0.9995 | 0.9995 | 0.9995 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bgfull-jbig2-inkstacked-notext-rot0` | 0.9904 | 0.9949 | 0.9943 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bgfull-flate-inkstacked-notext-rot0` | 0.9904 | 0.9949 | 0.9943 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inksingle-pic2-notext-rot0` | 0.9885 | 0.9976 | 0.9945 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg2000-rgb-bgfull-jbig2-inksingle-pic2-notext-rot0` | 0.9885 | 0.9966 | 0.9947 (0.9500) | Pass |
+| `text_and_pictures-jpeg-jbig2-inksingle-pic2-notext-rot0` | 0.9958 | 0.9990 | 0.9979 (0.9500) | Pass |
+| `text_and_pictures-jpeg2000-jbig2-inksingle-pic2-notext-rot0` | 0.9983 | 0.9992 | 0.9983 (0.9500) | Pass |
+| `mixed-jpeg-flatewrap-rgb-bgfull-jbig2-inksingle-notext-rot0` | 0.9927 | 0.9986 | 0.9966 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-flatewrap-rgb-bgfull-jbig2-inksingle-pic1-notext-rot0` | 0.9897 | 0.9981 | 0.9954 (0.9500) | Pass |
+| `photo_only-jpeg-flatewrap-rgb-notext-rot0` | 0.9623 | 0.9934 | 0.9884 (0.9500) | Pass |
+| `text_and_pictures-jpeg-flatewrap-jbig2-inksingle-pic1-notext-rot0` | 0.9970 | 0.9994 | 0.9988 (0.9500) | Pass |
+| `photo_only-jpeg-grey-notext-rot0` | 0.9895 | 0.9947 | 0.9940 (0.9500) | Pass |
+| `photo_only-jpeg2000-grey-notext-rot0` | 0.9928 | 0.9945 | 0.9940 (0.9500) | Pass |
+| `blank-text-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `mixed-jpeg-rgb-bgfull-jbig2-inksingle-text-rot0` | 0.9927 | 0.9986 | 0.9966 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inksingle-pic1-text-rot0` | 0.9897 | 0.9981 | 0.9954 (0.9500) | Pass |
+| `photo_only-jpeg-rgb-text-rot0` | 0.9623 | 0.9934 | 0.9884 (0.9500) | Pass |
+| `text_and_pictures-jpeg-jbig2-inksingle-pic1-text-rot0` | 0.9970 | 0.9994 | 0.9988 (0.9500) | Pass |
+| `text_only-jbig2-inksingle-text-rot0` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot0-crop` | 0.9982 | 0.9982 | 0.9982 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot90` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot90-crop` | 0.9957 | 0.9957 | 0.9957 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot180` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot180-crop` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot270` | 0.9956 | 0.9956 | 0.9956 (0.9500) | Pass |
+| `text_only-jbig2-inkstacked-notext-rot270-crop` | 0.9919 | 0.9919 | 0.9919 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot0` | 0.9867 | 0.9939 | 0.9923 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot0-crop` | 0.9864 | 0.9946 | 0.9923 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot90` | 0.9847 | 0.9939 | 0.9911 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot90-crop` | 0.9801 | 0.9887 | 0.9861 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot180` | 0.9870 | 0.9959 | 0.9931 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot180-crop` | 0.9870 | 0.9959 | 0.9931 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot270` | 0.9824 | 0.9919 | 0.9893 (0.9500) | Pass |
+| `mixed_and_pictures-jpeg-rgb-bgfull-jbig2-inkstacked-pic2-notext-rot270-crop` | 0.9798 | 0.9883 | 0.9866 (0.9500) | Pass |
+| `verbatim-rot0-crop` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot90` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot90-crop` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot180` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot180-crop` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot270` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `verbatim-rot270-crop` | 1.0000 | 1.0000 | 1.0000 (0.9500) | Pass |
+| `inplace-jpeg-requantised-grey-baseline-dct-rot0` | 0.9999 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-grey-baseline-flatedct-rot0` | 0.9999 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-grey-progressive-dct-rot0` | 0.9996 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-grey-progressive-flatedct-rot0` | 0.9922 | 0.9991 | 0.9991 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb420-baseline-flatedct-rot0` | 0.9997 | 0.9992 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb420-progressive-dct-rot0` | 0.9810 | 0.9987 | 0.9985 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb420-progressive-flatedct-rot0` | 0.9981 | 0.9991 | 0.9988 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb444-baseline-dct-rot0` | 0.9999 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb444-baseline-flatedct-rot0` | 0.9985 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb444-progressive-dct-rot0` | 0.9995 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-rgb444-progressive-flatedct-rot0` | 0.9945 | 0.9992 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-cmyk-baseline-dct-rot0` | 0.9999 | 0.9991 | 0.9990 (0.9500) | Pass |
+| `inplace-jpeg-requantised-cmyk-baseline-flatedct-rot0` | 0.9913 | 0.9657 | 0.9712 (0.9500) | Pass |
+| `inplace-jpeg-requantised-cmyk-progressive-dct-rot0` | 0.9994 | 0.9973 | 0.9970 (0.9500) | Pass |
+| `inplace-jpeg-downsampled-rgb-rot0` | 0.9963 | 0.9985 | 0.9989 (0.9500) | Pass |
+| `inplace-lossless-to-jpeg-rgb-rot0` | 0.9804 | 0.9952 | 0.9957 (0.9500) | Pass |
+| `inplace-lossless-redeflated-grey-none-rot0` | 1.0000 | 0.9994 | 0.9993 (0.9500) | Pass |
+| `inplace-lossless-redeflated-grey-png-rot0` | 1.0000 | 0.9993 | 0.9991 (0.9500) | Pass |
+| `inplace-lossless-redeflated-rgb-none-rot0` | 1.0000 | 0.9994 | 0.9993 (0.9500) | Pass |
+| `inplace-lossless-redeflated-rgb-png-rot0` | 1.0000 | 0.9993 | 0.9991 (0.9500) | Pass |
+| `inplace-lossless-redeflated-cmyk-none-rot0` | 1.0000 | 0.9976 | 0.9987 (0.9500) | Pass |
+| `inplace-bitonal-to-jbig2-flate-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-bitonal-to-jbig2-ccitt-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-bitonal-to-jbig2-imagemask-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-smask-pair-downsampled-rot0` | 0.9980 | 0.9982 | 0.9982 (0.9500) | Pass |
+| `inplace-form-xobject-rot0` | 0.9804 | 0.9952 | 0.9957 (0.9500) | Pass |
+| `inplace-kept-indexed-colour-space-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-kept-inline-image-rot0` | 1.0000 | 0.9993 | 0.9990 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-1bit-none-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-1bit-png-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-2bit-none-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-2bit-png-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-4bit-none-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-4bit-png-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-8bit-none-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-8bit-png-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-grey-2bit-none-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-icc1-2bit-none-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-icc3-2bit-none-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-1bit-none-oddwidth-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-2bit-none-oddwidth-rot0` | 1.0000 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-4bit-none-oddwidth-rot0` | 1.0000 | 0.9995 | 0.9994 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-smask-rot0` | 1.0000 | 0.9982 | 0.9980 (0.9500) | Pass |
+| `inplace-lossless-to-indexed-rgb-downsampled-rot0` | 0.9999 | 0.9952 | 0.9946 (0.9500) | Pass |
+| `inplace-lossless-to-quantised-indexed-rgb-rot0` | 0.9841 | 0.9994 | 0.9992 (0.9500) | Pass |
+| `inplace-lossless-to-quantised-indexed-rgb-smask-rot0` | 0.9853 | 0.9989 | 0.9987 (0.9500) | Pass |
+| `inplace-lossless-to-quantised-indexed-icc3-rot0` | 0.9841 | 0.9994 | 0.9992 (0.9500) | Pass |
+
+</details>
 
 ### 3.6 Optional JPEG encoder
 
