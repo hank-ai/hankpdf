@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 
 from scripts.bench_competitors import Match, Row, relate
-from scripts.bench_corpus import census_summary, scan_pdf
+from scripts.bench_corpus import census_summary, compare_metrics, scan_pdf
 from scripts.fetch_corpus import fetch_one
 from scripts.generate_corpus.make_compression_classes import blank_page
 from scripts.generate_corpus.make_structure_classes import annotated_scan_page
@@ -54,3 +54,20 @@ def test_corpus_refresh_replaces_a_cached_file_only_after_verification(tmp_path:
     source.write_bytes(updated)
     assert fetch_one(fixture, cache_dir=cache)
     assert target.read_bytes() == updated
+
+
+def test_quality_delta_survives_a_change_in_filename_redaction() -> None:
+    def report(label: str, ssim: float) -> dict:
+        return {
+            "metrics": {},
+            "file_results": [
+                {
+                    "label": label,
+                    "path_sha1": "stable-file-identity",
+                    "pages": [{"index": 1, "quality": {"ssim": ssim, "digits_match": None}}],
+                }
+            ],
+        }
+
+    result = compare_metrics(report("new display label", 0.75), report("older display label", 0.5))
+    assert result["ssim_delta"] == 0.25

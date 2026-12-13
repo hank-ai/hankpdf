@@ -1305,13 +1305,19 @@ def set_metrics(files: Sequence[FileResult], *, ocr_enabled: bool) -> dict[str, 
     }
 
 
-def _page_map(set_entry: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+def _page_map(
+    set_entry: dict[str, Any], shared_paths: set[str]
+) -> dict[tuple[str, int], dict[str, Any]]:
     out: dict[tuple[str, int], dict[str, Any]] = {}
     for f in set_entry.get("file_results", []):
         if f.get("status") == "error":
             continue
+        path_id = f.get("path_sha1")
+        # A label can change with the privacy policy. Fall back to it only
+        # for legacy reports or files measured in a different checkout.
+        identity = f"path:{path_id}" if path_id in shared_paths else f"label:{f['label']}"
         for p in f.get("pages", []):
-            out[(f["label"], int(p["index"]))] = p
+            out[(identity, int(p["index"]))] = p
     return out
 
 
@@ -1325,13 +1331,18 @@ def compare_metrics(current: dict[str, Any], baseline: dict[str, Any] | None) ->
     """Return the ``--compare`` delta metrics for one set.
 
     Both arguments are set entries in the JSON shape (``metrics`` plus
-    ``file_results``). Pages match by (file label, page index).
+    ``file_results``). Pages match by file identity and source page index.
     """
     empty: dict[str, Any] = dict.fromkeys(COMPARE_METRICS)
     if baseline is None or baseline.get("metrics") is None or current.get("metrics") is None:
         return empty
-    cur_pages = _page_map(current)
-    base_pages = _page_map(baseline)
+    current_paths = {f["path_sha1"] for f in current.get("file_results", []) if f.get("path_sha1")}
+    baseline_paths = {
+        f["path_sha1"] for f in baseline.get("file_results", []) if f.get("path_sha1")
+    }
+    shared_paths = current_paths & baseline_paths
+    cur_pages = _page_map(current, shared_paths)
+    base_pages = _page_map(baseline, shared_paths)
     shared = sorted(set(cur_pages) & set(base_pages))
     ssim_pairs = [
         (cur_pages[k]["quality"]["ssim"], base_pages[k]["quality"]["ssim"])
