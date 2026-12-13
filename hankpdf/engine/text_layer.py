@@ -23,9 +23,8 @@ the next two bytes of the same destination). Without them, macOS Quartz
 (PDFKit) gave nothing for the pair. So a page with a character outside the
 BMP also gets a small font of its own for those characters only: its codes
 are given one per distinct character, from 1, in code-point order, and its
-CMap maps each code to the UTF-16BE pair of its character. The three
-readers give every character back with both fonts (see
-``tests/unit/engine/test_text_layer_unicode.py``). One such font holds
+CMap maps each code to the UTF-16BE pair of its character. The supported
+readers can extract characters from both fonts. One such font holds
 65,535 codes; a page with more distinct characters outside the BMP gets a
 second one, and so on. All fonts share one font program and one descriptor.
 

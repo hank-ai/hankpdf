@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 
+import pytesseract
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
@@ -55,6 +56,20 @@ def test_detects_multiple_words() -> None:
     texts = {b.text for b in result}
     assert "HELLO" in texts
     assert "WORLD" in texts
+    reference = pytesseract.image_to_data(
+        img, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
+    )
+    assert [(b.text, b.x, b.y, b.width, b.height) for b in result] == [
+        (
+            word,
+            reference["left"][i],
+            reference["top"][i],
+            reference["width"][i],
+            reference["height"][i],
+        )
+        for i, word in enumerate(reference["text"])
+        if word.strip()
+    ]
 
 
 def test_wordbox_has_bbox_within_image() -> None:

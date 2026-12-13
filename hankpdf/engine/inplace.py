@@ -2174,7 +2174,6 @@ def _target_size(
 #: (the one-image page carries the key) decides. Every replacement is also
 #: proved; the proof is the backstop, the table is the reason. A key that
 #: is not in the table does not change what pdfium draws, and it stays.
-#: tests/unit/engine/test_inplace_uses.py walks the table.
 IMAGE_KEY_DECISIONS: Final[dict[str, str]] = {
     "/Filter": "modelled: no filter, one /FlateDecode, /DCTDecode, /CCITTFaxDecode are "
     "decoded; JBIG2 and JPX input are kept; every other filter or chain is kept "

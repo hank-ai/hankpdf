@@ -1,8 +1,7 @@
 """The one way to save a document that comes from the input.
 
 Every save of a document derived from the input goes through
-:func:`save_pdf`. The unit test ``tests/unit/test_save_pin.py`` fails on a
-pikepdf ``.save(`` call anywhere else in ``hankpdf/``.
+:func:`save_pdf`.
 
 The helper always passes these settings to qpdf:
 
@@ -44,8 +43,7 @@ compresses nothing in this save (warning ``object-streams-uncompressed-N``).
 With ``compress_streams=False`` qpdf decodes no stream (it only drops
 ``/Crypt`` from a chain, see below).
 
-The set comes from an experiment, not from the qpdf documentation
-(``tests/unit/engine/test_save_filters.py`` repeats it on every run).
+The set is based on measurements with libqpdf.
 Measured 2026-11-12 with libqpdf 12.3.2 (pikepdf 10.5.1): one stream with
 valid data for each filter, written with ``stream_decode_level=none``,
 ``recompress_flate=False`` and ``compress_streams=True``; each Flate layer

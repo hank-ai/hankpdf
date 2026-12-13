@@ -31,8 +31,7 @@ One call of :func:`tesseract_word_boxes` does these steps:
    Then it removes the directory, also on every error path.
 
 The command, the PNG input and the TSV parse give the same words as the
-``pytesseract.image_to_data`` call that hankpdf used before 2026-11-12
-(``tests/unit/engine/test_ocr_parity.py``).
+``pytesseract.image_to_data`` call that hankpdf used before 2026-11-12.
 
 Cross-host note: Tesseract's LSTM output is NOT bit-deterministic across
 hosts (float32 BLAS ordering varies). Tests assert on content, not on exact

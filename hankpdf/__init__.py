@@ -1489,8 +1489,7 @@ _CAP_OFF_CODE: Final = "worker-memory-cap-off"
 _PAGE_HOOK_CODE: Final = "ran-with-test-page-hook"
 
 #: Every report code of a run that gives up part of the protection
-#: (docs/SPEC.md section 9.10, a table that tests/unit/test_protection_states.py
-#: compares with this list). "-N" stands for a number.
+#: is documented in docs/SPEC.md section 9.10. "-N" stands for a number.
 _PROTECTION_CODES: Final[tuple[str, ...]] = (
     "ran-in-process-inline-below-N-pages",
     "ran-in-process-triage-inline",

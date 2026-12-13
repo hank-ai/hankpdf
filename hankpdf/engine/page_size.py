@@ -10,8 +10,7 @@ cap: measured 2026-11-12, a document whose XMP inflates to 512 MiB gave
 size from the pikepdf page dictionary and decodes no stream.
 
 The rules are those of pdfium (``CPDF_Page``, ``CPDF_Array::GetRect``,
-``CFX_FloatRect``, ``FX_atonum``), checked against pdfium by experiment
-(``tests/unit/engine/test_page_size.py``):
+``CFX_FloatRect``, ``FX_atonum``), checked against pdfium by experiment:
 
 - A box is an array of exactly 4 entries; anything else is an empty box.
   An entry that is not a number reads as 0. The corners are normalised

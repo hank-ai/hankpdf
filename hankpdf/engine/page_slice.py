@@ -112,8 +112,7 @@ itself, nor an object that claims ``/Type /Page`` or ``/Pages``, nor what
 sits behind such a dictionary: the reference is gone from the slice.
 pdfium does not care about that ``/Type``: an OCMD that claims
 ``/Type /Page`` is still an OCMD, and a resource dictionary that claims
-``/Type /Pages`` is still used (found by the seeded property test of
-``tests/unit/engine/test_page_slice.py``). So the slicer does not predict
+``/Type /Pages`` is still used. So the slicer does not predict
 the drops: it observes them. After ``pages.append`` it walks the source
 page and its copy in lockstep, and records each place where the source
 holds an object and the copy holds nothing or null (a drop). A reference

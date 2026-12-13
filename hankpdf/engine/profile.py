@@ -47,8 +47,7 @@ class InplaceProfile:
 # that bend, "standard" sits at it, "fast" accepts about quality 25. The
 # tile and colour floors come from generated images and a private
 # page-level run (2026-11-11): luma tile 0.85 / 0.90 / 0.92, colour tile
-# 0.60 / 0.60 / 0.75. Change a mode here; tests/unit/engine/test_profile.py
-# pins the table.
+# 0.60 / 0.60 / 0.75. The public mode defaults are documented in docs/SPEC.md.
 _MODE_INPLACE: Final[dict[Mode, InplaceProfile]] = {
     "fast": InplaceProfile(
         target_dpi=200, mean_floor=0.975, luma_tile_floor=0.85, colour_tile_floor=0.60

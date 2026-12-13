@@ -3,8 +3,7 @@
 HankPDF runs four external programs: ``tesseract``, ``qpdf`` (version
 probes only), ``jbig2`` (jbig2enc) and the optional ``cjpeg`` of mozjpeg.
 Every module finds them with :func:`find_binary` and runs them by the
-absolute path that it returns. ``tests/unit/test_binary_resolver_pin.py``
-enforces this.
+absolute path that it returns.
 
 Why not :func:`shutil.which`
 ----------------------------
