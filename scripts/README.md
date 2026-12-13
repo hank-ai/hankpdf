@@ -83,7 +83,7 @@ uv run python scripts/bench_corpus.py --manifest tests/corpus/manifest.json \
     --out bench/
 ```
 
-- Each competitor is an external program. The harness runs it in a
+- External comparators run one at a time. OCRmyPDF uses one job. Each tool runs in a
   subprocess with a timeout (`--competitor-timeout`, default 1800 s). The
   harness does not import Ghostscript or OCRmyPDF code.
 - Each tool runs in its own session. At the timeout the harness kills the

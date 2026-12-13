@@ -172,7 +172,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -393,6 +393,8 @@ BINARY_TOOLS: dict[str, BinaryTool] = {
             "3",
             "--output-type",
             "pdf",
+            "--jobs",
+            "1",
             "--quiet",
             IN_TOKEN,
             OUT_TOKEN,
@@ -1539,20 +1541,18 @@ class HeadToHead:
             ),
         )
 
-        with ThreadPoolExecutor(max_workers=max(1, len(tools))) as ex:
-            runs = list(
-                ex.map(
-                    lambda t: run_tool(
-                        t,
-                        self.resolved[t.name],
-                        in_pdf,
-                        input_sha,
-                        cache_dir=self.cache_dir,
-                        timeout=self.timeout,
-                    ),
-                    tools,
-                )
+        # Each tool gets its own time interval and worker budget.
+        runs = [
+            run_tool(
+                tool,
+                self.resolved[tool.name],
+                in_pdf,
+                input_sha,
+                cache_dir=self.cache_dir,
+                timeout=self.timeout,
             )
+            for tool in tools
+        ]
         with tempfile.TemporaryDirectory(prefix="hpdf-modes-") as tmp:
             mode_runs = self._run_modes(bench, in_pdf, options, Path(tmp))
             out_paths = [r.out_path if r.status == "ok" else None for r in runs]
