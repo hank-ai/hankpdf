@@ -1,0 +1,56 @@
+"""Benchmark contracts exercised with generated, distributable inputs."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from scripts.bench_competitors import Match, Row, relate
+from scripts.bench_corpus import census_summary, scan_pdf
+from scripts.fetch_corpus import fetch_one
+from scripts.generate_corpus.make_compression_classes import blank_page
+from scripts.generate_corpus.make_structure_classes import annotated_scan_page
+
+
+def test_annotated_scan_census_preserves_structure_and_image_bytes() -> None:
+    (page,) = scan_pdf(annotated_scan_page())
+    image = page.single_full_page_image()
+    assert image is not None
+    assert page.annotations == 3
+    assert not page.has_vector_marks(output_side=False)
+    assert image.stream_bytes > 0
+    census = census_summary(page)
+    assert census["ct_bytes"] == image.stream_bytes
+    assert census["mask_bytes"] == 0
+
+
+def test_matched_quality_size_comparison_requires_colour_agreement() -> None:
+    reference = Row("reference", "ok", 1000, 0.97, ssim_colour=0.96)
+    compact = Row("compact", "ok", 800, 0.98, ssim_colour=0.80)
+    faithful = Row("faithful", "ok", 1200, 0.97, ssim_colour=0.96)
+    assert relate(reference, [compact, faithful]) == Match("reference", "behind", "faithful")
+
+
+def test_corpus_refresh_replaces_a_cached_file_only_after_verification(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    target = cache / "sample.pdf"
+    original = blank_page()
+    target.write_bytes(original)
+
+    updated = annotated_scan_page()
+    source = tmp_path / "download.pdf"
+    fixture = {
+        "url": source.as_uri(),
+        "filename": target.name,
+        "bytes": len(updated),
+        "sha256": hashlib.sha256(updated).hexdigest(),
+    }
+    source.write_bytes(updated[: len(updated) // 2])
+    assert not fetch_one(fixture, cache_dir=cache)
+    assert target.read_bytes() == original
+    assert list(cache.iterdir()) == [target]
+
+    source.write_bytes(updated)
+    assert fetch_one(fixture, cache_dir=cache)
+    assert target.read_bytes() == updated

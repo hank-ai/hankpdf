@@ -16,67 +16,35 @@ The threat model below inventories attack surfaces and mitigations. High level: 
 
 | Attacker | Capability | In-scope? |
 |---|---|---|
-| Hostile PDF author | Crafts malformed PDF, hopes victim runs HankPDF on it | **Yes** — primary threat |
-| Malicious dependency upstream | Ships malicious code inside pdfium / Tesseract / qpdf etc. | Partial — relies on upstream CVE hygiene + pinning + OIDC provenance |
-| Compromised contributor | Adds a backdoor via PR | **Yes** — CI lint + code review + no merge without green build |
-| Compromised release machine | Our own build machine exfiltrates data or publishes malicious wheel | Partial — mitigated by GitHub OIDC trusted publishing (no long-lived tokens); out of scope for a self-hosted build |
-| Network attacker | MitM between user and PyPI / GHCR | Partial — mitigated by TLS + PyPI / GHCR's own integrity checks |
+| Hostile PDF author | Crafts malformed PDF, hopes victim runs HankPDF on it | **Yes**, primary threat |
+| Malicious dependency upstream | Ships malicious code inside pdfium / Tesseract / qpdf etc. | Partial, relies on upstream CVE hygiene + pinning + OIDC provenance |
+| Compromised contributor | Adds a backdoor via PR | **Yes**, CI lint + code review + no merge without green build |
+| Compromised release machine | Our own build machine exfiltrates data or publishes malicious wheel | Partial, mitigated by GitHub OIDC trusted publishing (no long-lived tokens); out of scope for a self-hosted build |
+| Network attacker | MitM between user and PyPI / GHCR | Partial, mitigated by TLS + PyPI / GHCR's own integrity checks |
 
 ## Attack surfaces & mitigations
 
-### 1. Hostile PDF → parser RCE / memory corruption
+### 1. Input parsing and resource limits
 
-```
-Hostile PDF → pdfium or qpdf or Tesseract or jbig2enc → RCE → escape to user's host
-```
+The default configuration runs the initial structure probe and page rendering in child processes. Native tool checks, page and pixel limits, timeouts and worker memory limits reduce the impact of malformed documents. The report includes warnings when a protection is unavailable. The worker cap is not a cap on total memory used by the calling application. For untrusted inputs, use an isolated account or container with host-level resource limits.
 
-**Mitigations:**
-- **Wall-clock and per-page watchdogs** (implemented): `per_page_timeout_seconds` is enforced via `future.result(timeout=…)` (serial) and `as_completed(timeout=…)` (parallel); `total_timeout_seconds` is checked at phase boundaries via `_check_total_timeout`. Raises typed `PerPageTimeoutError` / `TotalTimeoutError` / `OcrTimeoutError` (exit codes `[E-TIMEOUT-PER-PAGE]`, `[E-TIMEOUT-TOTAL]`, `[E-OCR-TIMEOUT]`).
-- **Subprocess resource caps via RLIMIT_AS + Job Object** (implemented as of 0.3.0): per-page workers self-apply a memory cap on init. Linux/macOS uses `resource.setrlimit(RLIMIT_AS)` (macOS kernel rejects this; the watchdog backstops); Windows ≥ 8 uses ctypes against `kernel32.dll` to assign each worker to a Job Object with `JOB_OBJECT_LIMIT_PROCESS_MEMORY` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Default cap is `min(max(8 GB, 16 × input_size), 16 GB)`, further clamped by an aggregate-envelope check against `psutil.virtual_memory().available × 0.7 / n_workers`. A parent-side psutil RSS watchdog runs as a redundant backstop with cooperative shutdown (workers check a shared `mp.Event` at safe-write boundaries; never SIGTERM mid-write). RLIMIT_CPU per-page CPU cap remains planned for a future release. See `hankpdf/sandbox/platform_caps.py` and `_compute_worker_mem_cap` in `hankpdf/__init__.py`.
-- **DoS caps** (implemented): `--image-dpi ≤ 1200`, `--pages` cardinality ≤ 1 M, `--max-workers ≤ 256`, sub-byte `--max-output-mb` rejected at parse time, timeout flags validated > 0.
-- **Decompression-bomb guard** (implemented): `PIL.Image.MAX_IMAGE_PIXELS` set at import in `hankpdf/_pillow_hardening.py` to `MAX_BOMB_PIXELS` (~715 Mpx); Pillow's `DecompressionBombError` is translated to our typed exception and routes to exit `[E-INPUT-DECOMPRESSION-BOMB]` (exit 16). A pre-allocation pixel-budget check in `hankpdf/engine/image_export.py` computes `target_w × target_h` from page geometry *before* rasterization — not after.
-- **JBIG2 decoder hardening** (implemented): we never re-decode existing `/JBIG2Decode` streams outside the sandbox (ForcedEntry / CVE-2021-30860 attack class).
-- **Ghostscript excluded** from the stack: historically the worst CVE offender plus AGPL-problematic.
-- **Docker image** (partial): non-root user is implemented (`docker/Dockerfile`). Read-only rootfs and baked seccomp profile are listed for Phase 6 in `docker/README.md` but **not yet applied** — the image is still a Phase-0 skeleton. See `docs/ROADMAP.md` §T4.7.
+PDF output drops unsupported active content and records removed structures in the strip log. Page extraction and compression are not redaction. They can retain content and resources useful to render the surviving pages.
 
-### 2. Hostile PDF → silent content drift
+### 2. Content fidelity
 
-```
-Hostile PDF → compresses successfully → output has subtly wrong content → user relies on it
-```
+Built-in quality checks can keep a page or image unchanged when an encoding changes visible detail. Enable `--verify` for a comparison against the source before accepting an output. The report distinguishes skipped, failed and passed verification. Preserve the source when archival fidelity matters.
 
-**Mitigations:**
-- **Content-preservation verifier** (implemented, opt-in): OCR Levenshtein diff ≤ 2%, reading-order-insensitive bag-of-lines Levenshtein, global SSIM ≥ 0.92, tile-level min SSIM ≥ 0.85, **digit-multiset exact match** on numeric tokens, structural audit (page count, annots, forms). The verifier is **off by default** (`skip_verify=True`). Pass `--verify` to enable. When skipped, the CLI emits a `[W-VERIFIER-SKIPPED]` banner on stderr so users know verification did not run; the report carries `status="skipped"` and a `verifier-skipped` warning code. To treat skipped verification as a hard failure in automation, check for exit code `[E-VERIFIER-FAIL]` or assert `report.verifier.status != "skipped"`.
-- **Safe mode** tightens thresholds and escalates to human review on any tile SSIM < 0.96.
-- **Signed PDFs**: refuse by default (`[E-INPUT-SIGNED]`). Explicit opt-in required. Certifying signatures (`/Perms /DocMDP`) need a second, stricter flag (`[E-INPUT-CERTIFIED-SIGNED]`).
+### 3. Lossless bitonal masks
 
-### 3. Hostile PDF → JBIG2 6↔8 substitution (Xerox bug class)
+JBIG2 masks use lossless generic-region coding. `--legal-mode` is reserved and the current CLI rejects it. No output claims PDF/A conformance.
 
-**Mitigations:**
-- JBIG2 generic region coding only. Symbol mode and refinement flag (`-r`) are **absent from the wrapper**, not merely defaulted off.
-- `--legal-mode` / `legal_codec_profile="ccitt-g4"` forces CCITT G4 instead of JBIG2 for users who require BSI / NARA compliance. **Note**: `legal_codec_profile` raises `NotImplementedError` in the current build — this is a planned feature (Phase 3). The `--legal-mode` CLI flag is accepted but the engine guard will reject it. See `docs/ROADMAP.md`.
+### 4. Password handling
 
-### 4. Password leakage
+Supply an input password through `--password-file` or `HANKPDF_PASSWORD`. Restrict access to the file or environment and the process account. Rewritten encrypted PDFs are emitted without encryption; check the report before sharing output.
 
-```
-User passes password → ends up in ps output, core dump, or log
-```
+### 5. Local diagnostics
 
-**Mitigations:**
-- Passwords never on argv (verified): `--password-file PATH` or `HANKPDF_PASSWORD` env var only. No `--password <string>` flag exists in the CLI.
-- Password buffer zeroed on process exit.
-- `PR_SET_DUMPABLE=0` on Linux child to prevent core-dump leakage (planned — no implementation found in this build; sandbox subprocess not yet written).
-
-### 5. Content leakage via logs
-
-```
-User pipes logs to a server → /Title, /Author, OCR text end up in a log store
-```
-
-**Mitigations:**
-- Filenames hashed when logged (`sha1(basename)[:8]…basename[-8:]`).
-- OCR text, `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Producer` never logged verbatim.
-- CI lint rule bans `logger.info(f"...{filename}...")` and similar patterns.
+The CLI uses a short hash and recognized file type in place of document filenames. A correlation ID associates structured messages with a run. The sidecar next to a file output identifies the written files and should be treated as local operational data.
 
 ### 6. Release artifact tampering
 
@@ -85,7 +53,7 @@ Attacker compromises our PyPI / GHCR / GitHub release → ships malicious wheel
 ```
 
 **Mitigations:**
-- **PyPI trusted publishing via GitHub OIDC** — no long-lived API tokens that could leak.
+- **PyPI trusted publishing via GitHub OIDC**, no long-lived API tokens that could leak.
 - **GHCR publishes via GitHub OIDC**. Each pushed image is cosign-signed (keyless, same OIDC issuer) and carries a SLSA v1 build-provenance attestation + SPDX SBOM. Consumers pin by digest and verify via `cosign verify` + `gh attestation verify`.
 - **Dockerfile pins the base image by digest** (`python:3.14-slim-trixie@sha256:…`). Every apt package is pinned to an explicit version. Dependabot's docker + github-actions + pip ecosystems propose bumps.
 - **Workflows pin every action by commit SHA** (not tag) so a compromised tag on `actions/*` can't silently change what we run.
@@ -103,16 +71,12 @@ Upstream gets compromised → we pull in a malicious version via `pip install`
 - **Dep floor pins** on the sharp edges (qpdf ≥ 11.6.3, OpenJPEG ≥ 2.5.4).
 - **Dependabot** opens PRs for upgrades; CI runs the golden corpus before merge.
 - **Weekly pypdfium2 canary** measures rendering-fidelity drift on upgrades.
-- **No AGPL / GPL deps** — permissive only, reduces the legal-plus-technical surface.
+- **No AGPL / GPL deps**, permissive only, reduces the legal-plus-technical surface.
 - **jbig2enc vendored** (upstream unmaintained) with a known-good commit hash.
 
-### 8. Compromised contributor (PR injection)
+### 8. Review and testing
 
-**Mitigations:**
-- CI green required before merge (lint + mypy + unit tests + integration tests).
-- Review required on every PR.
-- No merge access on `main` without review.
-- Pre-commit hooks run ruff + mypy on every local commit.
+The repository workflows define the checks for a proposed change. See [the contribution guide](../CONTRIBUTING.md) and [the private reporting instructions](../SECURITY.md) for the appropriate review path.
 
 ## Out of scope
 
@@ -127,5 +91,3 @@ This doc gets reviewed:
 - On any new CVE in our dep chain.
 - On any change to the engine pipeline that adds a new attack surface.
 - Annually as a clean sweep.
-
-**Last reviewed**: 2026-05-02 — updated for v0.3.0 production-safety hardening release. Key changes from this release: RLIMIT_AS / Job Object per-page memory caps are now **implemented** across Linux, macOS, and Windows (was: planned). Decompression-bomb regression corpus added; structured refusals wired for huge-MediaBox, xref-loop, and ObjStm-explosion fixtures. RLIMIT_CPU per-page CPU caps, read-only rootfs / seccomp Docker hardening, `PR_SET_DUMPABLE` on Linux, and CCITT G4 legal-mode codec **remain planned** for future releases.

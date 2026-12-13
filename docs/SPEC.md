@@ -1,10 +1,10 @@
-# HankPDF — Functional Specification
+# HankPDF: Functional Specification
 
 Precise behaviors, contracts, and data formats. For the *why* behind these choices see [ARCHITECTURE.md](ARCHITECTURE.md). For algorithm and codec background see [KNOWLEDGE.md](KNOWLEDGE.md).
 
 ## 1. Python API (source of truth)
 
-All other surfaces (CLI, Docker entrypoint) call this API internally.
+All other surfaces (CLI, Docker entrypoint) call this API internally. The dataclasses in `hankpdf/types.py` are the source of truth.
 
 ### 1.1 Types
 
@@ -12,92 +12,90 @@ All other surfaces (CLI, Docker entrypoint) call this API internally.
 @dataclass(frozen=True)
 class CompressOptions:
     # Engine selection
-    engine: Literal["mrc", "downsample-only"] = "mrc"
-    bg_codec: Literal["jpeg", "jpeg2000"] = "jpeg"  # jpeg2000 is ~10-20% smaller on paper textures; +~1-2s/page at 300 DPI (demoted to jpeg in fast mode)
+    engine: Literal["mrc", "downsample-only"] = "mrc"  # reserved: no code reads it; compress() always runs the MRC engine
+    bg_codec: Literal["jpeg", "jpeg2000"] = "jpeg"  # jpeg2000: each layer is coded at the PSNR of its JPEG and kept only when smaller; about 1 to 5 s per megapixel of layer; fast mode always uses jpeg (warning bg-codec-jpeg2000-demoted-fast-mode)
 
     # Quality / ratio knobs
-    target_bg_dpi: int = 150            # background layer DPI after downsample
-    target_color_quality: int = 55      # JPEG / JPEG2000 quality 0-100 for bg (calibrated 0-100, NOT PSNR dB)
-    bg_chroma_subsampling: Literal["4:4:4", "4:2:2", "4:2:0"] = "4:4:4"  # 4:4:4 avoids smearing colored text in bg
-    force_monochrome: bool = False      # skip color detection, treat all as B&W
+    target_bg_dpi: int | None = None    # background layer DPI; None = the mode default (section 1.3); an explicit value wins in every mode
+    target_color_quality: int = 55      # JPEG quality 0-100 on the Pillow scale (not PSNR dB) of the background, the picture crops and the photo-page image
+    bg_chroma_subsampling: Literal["4:4:4", "4:2:2", "4:2:0"] | None = None  # None = the mode default (section 1.3); 4:4:4 keeps coloured text sharp in the background
+    jpeg_encoder: Literal["auto", "pillow"] = "auto"  # auto: try the optional mozjpeg binary per JPEG layer, keep it only when smaller at the same luma and colour SSIM; pillow: Pillow only, never look for mozjpeg (same bytes on every machine). Other values raise ValueError.
+    inplace_target_dpi: int | None = None    # in-place path: DPI of a downsampled image, 50-600 (an image is downsampled above 1.5 x this); None = the mode default (section 1.3)
+    inplace_ssim_floor: float | None = None  # in-place path: the per-image luma mean SSIM floor, above 0.5 and at most 1.0; None = the mode default (section 1.3). The luma tile and colour tile floors of the guard stay at the mode's (ARCHITECTURE section 4.3.6)
+    force_monochrome: bool = False      # paint every mask in grey and drop colour; every page is rebuilt
     mode: Literal["fast", "standard", "safe"] = "standard"
 
     # Archival / legal profile
-    legal_codec_profile: str | None = None  # reserved: "ccitt-g4" raises NotImplementedError until a later phase
-    target_pdf_a: bool = False          # target PDF/A-2u output (stricter codec/color-space constraints)
+    legal_codec_profile: str | None = None  # not built: "ccitt-g4" makes compress() raise NotImplementedError; the run stops
+    target_pdf_a: bool = False          # not built: True makes compress() raise NotImplementedError; the run stops, so no output claims PDF/A
 
-    # OCR behavior — off by default; --ocr opts in (adds ~5 s/page to embed a searchable text layer)
-    ocr: bool = False                   # write an embedded OCR text layer to the output PDF
-    ocr_language: str = "eng"           # Tesseract language code(s), e.g. "eng+spa"
+    # OCR behavior. An existing text layer that passes the quality check always stays.
+    ocr: bool = False                   # run Tesseract on a page with no text layer or a poor one; a kept page (in place or verbatim) gets an invisible OCR overlay (section 8.5: ocr-text-added-kept-pages-N)
+    ocr_language: str = "eng"           # Tesseract language code(s), for example "eng+spa"
+    strip_text_layer: bool = False      # the output gets no text layer; every page is rebuilt
+    re_ocr: bool = False                # ignore the existing text layer and run Tesseract on every page; every page is rebuilt
 
     # Safety / behavior gates
-    allow_signed_invalidation: bool = False     # opt-in for signed PDFs (invalidates signature)
+    allow_signed_invalidation: bool = False     # opt-in for signed PDFs (invalidates the signature)
     allow_certified_invalidation: bool = False  # stricter opt-in for /Perms/DocMDP certifying signatures
-    allow_embedded_files: bool = False          # keep /EmbeddedFiles instead of stripping
-    accept_drift: bool = False                  # if True, verifier-flagged drift → warning instead of abort
-    skip_verify: bool = True                    # skip content-drift verifier (default True; --verify turns it on)
-    password: str | None = None                 # for encrypted inputs
+    preserve_signatures: bool = False   # a signed input comes back verbatim (signature stays valid): status="passed_through",
+                                        # signature_state="passthrough-preserved", warning passthrough-signed.
+                                        # Mutually exclusive with allow_signed_invalidation (OptionConflictError, a ValueError).
+    allow_embedded_files: bool = False  # keep the attachments as inert data: the /EmbeddedFiles tree, /EF, the catalog /AF, /FileAttachment annotations (section 4.4); every other active content is still removed
+    accept_drift: bool = False          # if True, verifier-flagged drift is a warning, not an abort
+    skip_verify: bool = True            # skip the content-drift verifier (default True; --verify turns it on)
+    password: str | None = None         # for encrypted inputs
 
     # Thresholds
     min_input_mb: float = 0.0           # below this, skip compression and pass through
-    min_ratio: float = 1.5              # if achieved ratio < this, return original
-    min_image_byte_fraction: float = 0.30  # per-page MRC gate; pages below this fraction are emitted verbatim. See §4.1b.
+    min_ratio: float = 1.5              # if the achieved ratio is below this, return the input
+    min_image_byte_fraction: float = 0.30  # per-page MRC gate; a page below this fraction takes the in-place path. See section 4.1b.
 
     # Limits
-    max_pages: int | None = None        # refuse inputs over this page count
-    max_input_mb: float = 2000.0        # refuse inputs over this size
-    per_page_timeout_seconds: int = 120
-    total_timeout_seconds: int = 1200
-    photo_target_dpi: int = 200         # DPI for PHOTO_ONLY pages (higher than bg to preserve micro-detail)
+    max_pages: int | None = 10000       # refuse inputs over this page count; None disables the check (API only)
+    max_input_mb: float = 250.0         # refuse inputs over this size
+    per_page_timeout_seconds: int = 120  # a finite number of seconds above 0 (ValueError otherwise)
+    total_timeout_seconds: int = 1200   # a finite number of seconds; 0 = no total limit (API only: the CLI needs > 0)
+    photo_target_dpi: int = 200         # DPI of the photo-page image and of each picture crop; the engine uses min(this, page render DPI)
 
-    # Concurrency — each worker gets its own single-page slice (memory scales with workers × 1 page, not workers × whole source)
-    max_workers: int = 0                # 0 = auto (cpu_count-2, ≥1); 1 = serial; N>1 = exactly N workers
+    # Concurrency: each worker gets its own single-page slice (memory scales with workers x 1 page, not workers x whole source)
+    max_workers: int = 0                # 0 = auto (cpu_count - 1, at least 1); 1 = one worker process; N > 1 = at most N worker processes (section 9)
     max_worker_memory_mb: int | None = None  # per-worker memory cap override (MB).
                                              # None = auto via _compute_worker_mem_cap:
-                                             #   min(max(8 GB, 16 × input_size), 16 GB),
+                                             #   min(max(8 GB, 16 x input_size), 16 GB),
                                              # then clamped by the aggregate-envelope check
-                                             #   psutil.virtual_memory().available × 0.7 / n_workers.
-                                             # 0 = disable cap entirely (advanced; opts out of
-                                             # both the platform setrlimit/Job Object cap and the
-                                             # parent-side psutil RSS watchdog).
-                                             # If the requested cap × n_workers would exceed
-                                             # 70% of host RAM at startup, compress() raises
+                                             #   psutil.virtual_memory().available x 0.7 / n_workers.
+                                             # Under memory pressure the engine lowers the worker
+                                             # count first (warning workers-reduced-for-memory-N-to-M).
+                                             # 0 = disable the cap (advanced; opts out of both the
+                                             # platform setrlimit/Job Object cap and the parent-side
+                                             # psutil RSS watchdog).
+                                             # If one worker cannot get 256 MB, compress() raises
                                              # HostResourceError (exit 19, [E-HOST-RESOURCE]).
 
-    # Signature handling
-    preserve_signatures: bool = False   # if True, signed inputs are passed through verbatim
-                                        # (signature stays valid). status="passed_through",
-                                        # signature_state="passthrough-preserved",
-                                        # warning [W-PASSTHROUGH-SIGNED] emitted.
-
     # Output
-    emit_sidecar_manifest: bool = True
-    output_pdf_version: str = "1.7"     # output PDF version target
+    emit_sidecar_manifest: bool = True  # reserved: no code reads it (section 6)
+    output_pdf_version: str = "1.7"     # reserved: no code reads it
 
 @dataclass(frozen=True)
 class CompressReport:
     status: Literal["ok", "passed_through", "refused", "drift_aborted"]
-    exit_code: int                      # stable exit code; see §2.2
+    exit_code: int                      # 0, or 2 on a passthrough; see section 2.2
     input_bytes: int
     output_bytes: int
     ratio: float                        # input_bytes / output_bytes (1.0 if passthrough)
     pages: int
     wall_time_ms: int
-    engine: str
+    engine: str                         # always "mrc"
     engine_version: str
     verifier: VerifierResult
     input_sha256: str
     output_sha256: str
-    canonical_input_sha256: str | None  # see §5; None if canonicalization failed
-    warnings: tuple[str, ...] = ()      # structured warning codes; see §8.5
-    strips: tuple[str, ...] = ()        # what was stripped; see §4.4
-    reason: str | None = None           # human-readable reason if refused/drift
-    schema_version: int = 5             # sidecar / JSON report schema version (see §11)
-    strategy_distribution: Mapping[str, int] = field(default_factory=dict)
-    # strategy_distribution: per-page strategy counts — keys are
-    # "text_only", "photo_only", "mixed", "already_optimized"; values are
-    # page counts. Emitted by compress() for ratio post-mortems. See §8.5.
-    pages_skipped_verbatim: tuple[int, ...] = ()  # 0-indexed page indices skipped by the per-page MRC gate; empty on full-pipeline runs and on whole-doc passthrough. See §4.1b.
+    canonical_input_sha256: str | None  # see section 5; None if canonicalization failed
+    pages_skipped_verbatim: tuple[int, ...] = ()  # 0-indexed pages that are in the output unchanged; empty on whole-doc passthrough. See section 4.1b.
+    warnings: tuple[str, ...] = ()      # structured warning codes; see section 8.5
+    strips: tuple[str, ...] = ()        # what the sanitizer removed, as <code>-<count>; see section 4.4
+    reason: str | None = None           # human-readable reason if passed through, refused or drift
     signature_state: Literal[
         "none",
         "passthrough-preserved",
@@ -107,6 +105,39 @@ class CompressReport:
     signature_invalidated: bool = False
     worker_memory_cap_bytes: int = 0    # per-worker memory cap actually applied (bytes); 0 if uncapped
     worker_peak_rss_max_bytes: int = 0  # max observed worker RSS across the run (bytes); 0 if not measured
+    images_replaced_in_place: int = 0   # source image objects whose streams the in-place path replaced (section 2.3)
+    bytes_saved_in_place: int = 0       # stream bytes those replacements saved, before the structural save
+    image_skip_reasons: Mapping[str, int] = field(default_factory=dict)  # keep reason -> count (section 2.3)
+    candidate_wins: Mapping[str, int] = field(default_factory=dict)      # "in_place" / "mrc" / "verbatim" -> pages (section 2.3)
+    mrc_below_quality_floor: Mapping[str, int] = field(default_factory=dict)  # "in_place" / "verbatim" -> pages; {} without verification
+    schema_version: int = 6             # report schema version (see section 11)
+    strategy_distribution: Mapping[str, int] = field(default_factory=dict)
+    # strategy_distribution: per-page route counts. Keys are "text_only",
+    # "photo_only", "mixed", "in_place", "already_optimized", "blank",
+    # "text_and_pictures", "mixed_and_pictures"; values are page counts.
+    # See section 8.5 and ARCHITECTURE.md section 4.3.
+    background_coarse_pages: Mapping[str, int] = field(default_factory=dict)
+    # Pages whose background layer passed the coarse-background check, by
+    # the fraction of the planned background DPI it took ("1/2", "1/3").
+    # Empty when no page took a coarser layer. ARCHITECTURE.md 4.3.3 step 6a.
+    build_info: BuildInfo | None = None  # identity of the binary; None only when the version cannot be resolved
+    correlation_id: str = field(default_factory=_new_correlation_id)  # UUID4 hex, or the caller's id
+    jpeg_layer_encoders: Mapping[str, int]  # {"pillow": n, "mozjpeg": m}: the stored JPEG layers of the output by the encoder that made them (plain or under Flate; JPEG 2000 layers not counted). Both keys always present; 0/0 on a passthrough. Only the JPEG layers of rebuilt (MRC) pages count: a JPEG that the in-place path writes (ARCHITECTURE section 4.3.6; Pillow only, never mozjpeg) is not a layer, so an in-place-only output reports 0/0.
+
+@dataclass(frozen=True)
+class BuildInfo:
+    # Every field is a string; "?" means "not recorded".
+    version: str
+    git_sha: str
+    build_date: str
+    jbig2enc_commit: str
+    qpdf_version: str
+    tesseract_version: str
+    leptonica_version: str
+    python_version: str
+    os_platform: str
+    base_image_digest: str = "?"
+    mozjpeg_version: str = "?"          # banner of the mozjpeg cjpeg that the run used; "?" with jpeg_encoder="pillow" or when not found
 
 @dataclass(frozen=True)
 class VerifierResult:
@@ -120,19 +151,24 @@ class VerifierResult:
     color_preserved: bool = True        # false if monochrome-mode flattened a color page (see force_monochrome)
 
 class CompressError(Exception): ...
+class OptionConflictError(ValueError): ...         # the options contradict each other or the input; not a CompressError
 class EncryptedPDFError(CompressError): ...        # needs password
 class SignedPDFError(CompressError): ...           # signed, needs opt-in
-class CertifiedSignatureError(SignedPDFError): ... # /Perms/DocMDP — stricter opt-in required
+class CertifiedSignatureError(SignedPDFError): ... # /Perms/DocMDP: stricter opt-in required
 class MaliciousPDFError(CompressError): ...        # sandbox resource cap exceeded
 class ContentDriftError(CompressError): ...        # verifier failed
 class OversizeError(CompressError): ...            # exceeds max_input_mb or max_pages
 class DecompressionBombError(CompressError): ...   # exceeds Pillow MAX_IMAGE_PIXELS or pixel-count cap
 class CorruptPDFError(CompressError): ...          # unrecoverable by pikepdf/qpdf
 class EnvironmentError(CompressError): ...         # qpdf/pdfium version floor violated; see --doctor
-class HostResourceError(CompressError): ...        # requested cap × n_workers exceeds 70% of host RAM (exit 19)
+class OcrTimeoutError(CompressError): ...          # a Tesseract call ran past the per-page timeout
+class PerPageTimeoutError(CompressError): ...      # a page ran past per_page_timeout_seconds
+class TotalTimeoutError(CompressError): ...        # the run ran past total_timeout_seconds
+class MemoryCapExceededError(CompressError): ...   # a worker exceeded its memory cap (exit 18)
+class HostResourceError(CompressError): ...        # one worker cannot get its minimum memory (exit 19)
 ```
 
-`ProgressEvent` is emitted via the optional `progress_callback` parameter on `compress()` (see §1.2). Carries no PHI — only pipeline phase, page indices, strategy names, byte counts, and ratios. The CLI drives its tqdm bar from these events; programmatic callers can log them, collect metrics, or drive their own UI.
+`ProgressEvent` is emitted via the optional `progress_callback` parameter on `compress()` (see section 1.2). It carries no PHI: only the pipeline phase, page indices, strategy names, byte counts and ratios. The CLI drives its tqdm bar from these events. Programmatic callers can log them, collect metrics, or drive their own UI.
 
 ```python
 ProgressPhase = Literal[
@@ -155,7 +191,7 @@ class ProgressEvent:
     ratio: float | None = None          # set for page_done: true per-page file ratio
     input_bytes: int | None = None      # set for page_done: this page's size in the input PDF
     output_bytes: int | None = None     # set for page_done: this page's size in the output PDF
-    verifier_passed: bool | None = None # set for page_done: False if the per-page verifier failed
+    verifier_passed: bool | None = None # set for page_done: False if the per-page verifier failed, None if it did not run
 ```
 
 ### 1.2 Functions
@@ -167,6 +203,7 @@ def compress(
     *,
     progress_callback: Callable[[ProgressEvent], None] | None = None,
     only_pages: set[int] | None = None,
+    correlation_id: str | None = None,
 ) -> tuple[bytes, CompressReport]:
     """
     Compress a PDF. Returns (output_bytes, report).
@@ -176,37 +213,58 @@ def compress(
     On refuse or drift: raises the appropriate exception.
 
     progress_callback: optional fn(event: ProgressEvent) -> None invoked at
-    pipeline milestones (triage, per-page start/done, merge, verify). No PHI
-    is emitted — see §1.1 ProgressEvent. The CLI drives tqdm from these.
+    pipeline milestones (triage, per-page start/done, merge, verify). No document content
+    is emitted (see section 1.1 ProgressEvent). The CLI drives tqdm from these.
 
     only_pages: 1-indexed page numbers to restrict processing to. Output PDF
     contains only the selected pages, in original order. Pages outside the
     set are skipped entirely (no rasterize / OCR / verify). Useful for smoke
     tests and partial re-processing.
+
+    correlation_id: optional, [A-Za-z0-9._:-]{1,64}; stamped onto the
+    report. None gives a fresh UUID4 hex.
     """
 
 def compress_stream(
     input_stream: IO[bytes],
     output_stream: IO[bytes],
-    options: CompressOptions = CompressOptions(),
+    options: CompressOptions | None = None,
+    *,
+    correlation_id: str | None = None,
 ) -> CompressReport:
     """
-    Streaming variant. Writes to output_stream, returns report.
-    Used by CLI stdin/stdout mode and the server worker.
+    Reads the whole input stream, calls compress(), and writes the output
+    to output_stream. Returns the report.
     """
 
-def triage(input_data: bytes) -> TriageReport:
+def triage(input_data: bytes, *, password: str | None = None) -> TriageReport:
     """
     Cheap structural scan. Never decodes image streams.
     Returns classification + detected hazards.
     """
 ```
 
+### 1.3 Mode defaults
+
+`--mode` (`CompressOptions.mode`) selects one row of this table. An explicit option wins over its mode default in every mode. The values come from `hankpdf/engine/profile.py` (`_MODE_BACKGROUND`, `_MODE_INPLACE`) and from the mode DPI in `compress()`.
+
+| Mode | Render DPI (cap) | Background DPI | Background chroma | In-place target DPI | In-place mean SSIM floor | In-place luma tile floor | In-place colour tile floor |
+|---|---|---|---|---|---|---|---|
+| fast | 200 | 100 | 4:2:0 | 200 | 0.975 | 0.85 | 0.60 |
+| standard | 300 | 100 | 4:2:0 | 200 | 0.985 | 0.90 | 0.60 |
+| safe | 300 | 150 | 4:4:4 | 200 | 0.99 | 0.92 | 0.75 |
+
+- The options of the background columns are `target_bg_dpi` and `bg_chroma_subsampling`. The options of the in-place target DPI and the mean floor are `inplace_target_dpi` and `inplace_ssim_floor`. The tile floors have no option.
+- Fast mode codes the background as JPEG, also when `bg_codec="jpeg2000"`. Fast mode also plans both page results for a page with visible marks (ARCHITECTURE.md section 4.3).
+- Safe mode keeps the planned background DPI (no coarse background). Safe mode also uses the stricter verifier floors (ARCHITECTURE.md section 5).
+
 ## 2. CLI contract
 
 The CLI binary is named `hankpdf`. Same binary on Windows, macOS, Linux (file extension differs).
 
 ### 2.1 Flags
+
+`hankpdf --help` prints the same flags.
 
 ```
 hankpdf INPUT [-o OUTPUT] [--options...]
@@ -216,6 +274,14 @@ Positional:
 
 Output:
   -o, --output PATH         Path to output PDF, or "-" for stdout.
+                            The CLI also makes file names from PATH: the
+                            chunks, the image pages, the sidecar
+                            {stem}_correlation.json and a .partial file for
+                            each write. When one of these names is the input
+                            file (also through a link or a different letter
+                            case), the CLI writes nothing and exits 40. A
+                            PATH equal to the input is allowed: the CLI
+                            replaces the input with the complete output.
   --output-format {pdf,jpeg,png,webp}
                             Default: inferred from -o extension (.pdf, .jpg/
                             .jpeg, .png, .webp) or 'pdf' if unknown.
@@ -223,7 +289,10 @@ Output:
                             mode: each selected page is rendered and encoded
                             as a standalone image file (no MRC compression,
                             no verifier, no OCR). Use --pages to select a
-                            subset.
+                            subset. Each page renders in a worker process,
+                            with --max-worker-memory-mb,
+                            --per-page-timeout-seconds and
+                            --total-timeout-seconds (section 9).
   --max-output-mb FLOAT     Cap the output PDF size. If the compressed output
                             exceeds this value, split into multiple files
                             named {base}_001{ext}, {base}_002{ext}, ...
@@ -232,7 +301,7 @@ Output:
                             1200-chunk jobs produce {base}_0001{ext} rather
                             than a mix of 3- and 4-digit names that sort-lex
                             wrong. Useful for email attachment limits. A
-                            single page that's already larger than the cap
+                            single page that is already larger than the cap
                             is emitted alone (see stderr warning). PDF-only;
                             ignored in image-export mode. Ignored with
                             -o - (stdout).
@@ -247,29 +316,109 @@ Output:
                             `{base}_001.pdf` (or glob `{base}_*.pdf` and
                             sort lexically).
 
-Engine:
+                            The CLI writes each chunk when the split
+                            gives it and keeps only its name, size and
+                            flags, so the memory of the split does not
+                            grow with the chunk count. A chunk holds one
+                            page or more, so the page count bounds the
+                            chunk count. For a document of 999 pages or
+                            fewer, each chunk gets its final name at once.
+                            For a larger document, the chunks wait in a
+                            hidden staging directory in the output
+                            directory, and the CLI gives them their final
+                            names after the last chunk. The names are
+                            always max(3, len(str(total))) digits.
+                            Before the first write, the CLI refuses the
+                            run (exit 40) when any name that a split of
+                            the document's pages can use is the input
+                            file. A refused run writes nothing.
+                            When a chunk write fails, the chunks written
+                            before it stay and the CLI lists them
+                            (`E-OUTPUT-WRITE`, exit 30). When the split
+                            itself fails, the CLI prints `E-ENGINE-ERROR`
+                            (exit 30); the chunks written before it stay,
+                            but staged chunks are removed, because their
+                            names are not known.
+                            An output at or below the cap is written to
+                            PATH as it is. A signed passthrough
+                            (--preserve-signatures, signature_state
+                            passthrough-preserved) is never split: a chunk
+                            loses the signature. Over the cap it is
+                            written whole to PATH, with
+                            W-SINGLE-CHUNK-OVERSIZE and the report warning
+                            chunks-over-cap-1. An encrypted output (a
+                            passthrough of an encrypted input) over the
+                            cap is decrypted with the password of the run
+                            and split: the chunks are not encrypted
+                            (report warning output-not-encrypted, stderr
+                            W-OUTPUT-NOT-ENCRYPTED), as the output of a
+                            compressed encrypted input is not.
+                            Every PDF and image write looks for files of an
+                            earlier run first: each file of the
+                            {base}_NNN{ext} pattern that this run did not
+                            write, and PATH itself when this run wrote
+                            chunks, gives W-STALE-CHUNK-FILES.
+
+Engine (the mode defaults are in section 1.3):
   --mode {fast,standard,safe}      Default: standard.
-  --bg-codec {jpeg,jpeg2000}       Default: jpeg. jpeg2000 is ~10-20% smaller
-                                   on paper textures but adds ~1-2 s/page
-                                   (demoted to jpeg in fast mode).
-  --target-bg-dpi INT              Default: 150.
-  --target-color-quality INT       Default: 55 (0-100 scale).
-  --bg-chroma {4:4:4,4:2:2,4:2:0}  Default: 4:4:4 (preserves colored text;
-                                   4:2:0 is smaller but smears color on thin
-                                   strokes).
+  --bg-codec {jpeg,jpeg2000}       Default: jpeg. jpeg2000 codes each layer
+                                   at the PSNR of its JPEG and keeps it only
+                                   when it is smaller; it adds about 1 to 5 s
+                                   per megapixel of layer. fast mode always
+                                   uses jpeg.
+  --target-bg-dpi INT              Default: the mode default (100 in
+                                   standard and fast, 150 in safe). An
+                                   explicit value wins in every mode.
+  --inplace-target-dpi INT         In-place path: the DPI that a downsampled
+                                   image gets, 50 to 600. An image is
+                                   downsampled when it is placed above
+                                   1.5 x this. Default: the mode default
+                                   (200 in every mode). An explicit value
+                                   wins in every mode.
+  --inplace-ssim-floor FLOAT       In-place path: the per-image quality
+                                   floor (greyscale mean SSIM of a re-encoded
+                                   image against its source at the size of
+                                   the result), above 0.5 and at most 1.0.
+                                   The tile and colour floors of the guard
+                                   stay at the mode's.
+                                   Default: the mode default (0.975 in fast,
+                                   0.985 in standard, 0.99 in safe). An
+                                   explicit value wins in every mode.
+  --photo-target-dpi INT           DPI of the one image of a photo-only page
+                                   and of each picture crop. The engine uses
+                                   the lower of this value and the page
+                                   render DPI. Default: 200.
+  --target-color-quality INT       Default: 55 (0-100, the Pillow JPEG
+                                   scale). The quality of the background,
+                                   the picture crops and the photo-page
+                                   image.
+  --jpeg-encoder {auto,pillow}     Default: auto. auto tries the optional
+                                   mozjpeg binary on each JPEG layer and
+                                   keeps it only when it is smaller at the
+                                   same quality. pillow uses Pillow only:
+                                   the same input, version and options give
+                                   the same bytes on every machine.
+  --bg-chroma {4:4:4,4:2:2,4:2:0}  Default: the mode default (4:2:0 in
+                                   standard and fast, 4:4:4 in safe). 4:4:4
+                                   preserves colored text; 4:2:0 is smaller
+                                   but smears color on thin strokes. An
+                                   explicit value wins in every mode.
   --force-monochrome               Collapse mixed/photo pages to the text-only
                                    route. Emits
                                    page-N-color-detected-in-monochrome-mode
                                    warnings when color content is flattened.
-  --legal-mode                     RESERVED: raises NotImplementedError until
-                                   a later phase (CCITT G4 not yet built).
-  --target-pdfa                    Target PDF/A-2u output.
+  --legal-mode                     Not built: the run stops. One line
+                                   "error: ... is not built ..." and exit
+                                   40, before the input is read. (The CCITT
+                                   G4 profile is not built.)
+  --target-pdfa                    Not built: the run stops, as for
+                                   --legal-mode. No output claims PDF/A.
 
 Image-export (requires --output-format {jpeg,png,webp} or a matching -o extension):
   --image-dpi INT            DPI for image-export formats. Default: 150.
-                             300 for archival. Max: 1200 (above this =
-                             memory-exhaustion risk; argparse rejects with
-                             exit 2).
+                             300 for archival. Max: 1200 (above this, the
+                             render can exhaust memory; the parser rejects
+                             it with exit 40).
   --jpeg-quality INT         JPEG quality 0-100. Default: 75.
   --png-compress-level INT   PNG zlib compression level 0-9. 0=no compression,
                              9=max. Default: 6 (Pillow standard).
@@ -279,10 +428,21 @@ Image-export (requires --output-format {jpeg,png,webp} or a matching -o extensio
   --webp-lossless            Encode WebP losslessly (bigger file, pixel-exact
                              decode). Default: lossy WebP at --webp-quality.
 
-OCR:
-  --ocr / --no-ocr           Default: --no-ocr. --ocr embeds a searchable
-                             text layer (adds ~5 s/page).
+OCR (an existing text layer that passes the quality check always stays):
+  --ocr / --no-ocr           Default: --no-ocr. --ocr runs Tesseract on a
+                             page with no text layer or a poor one, so the
+                             page is searchable. A rebuilt page gets the
+                             text in its layer. A kept page (in place or
+                             verbatim, for example every bitonal scan) gets
+                             an invisible overlay before its content. A
+                             page with no overlay gets the warning
+                             page-N-ocr-text-not-added-page-kept-<reason>.
   --ocr-language STR         Default: eng.
+  --strip-text-layer         The output gets no text layer. Every page is
+                             rebuilt.
+  --re-ocr                   Ignore the existing text layer and run
+                             Tesseract on every page. Every page is
+                             rebuilt.
 
 Safety:
   --allow-signed-invalidation    Explicit opt-in for signed PDFs.
@@ -292,47 +452,65 @@ Safety:
                                  through verbatim (no compression) so the
                                  signature stays valid. Mutually exclusive
                                  with --allow-signed-invalidation.
-                                 Emits warning [W-PASSTHROUGH-SIGNED].
-  --allow-embedded-files         Keep /EmbeddedFiles instead of stripping.
-  --password-file PATH           Read password from file. Never use
-                                 --password on CLI; env var
-                                 HANKPDF_PASSWORD also works.
+                                 Report warning passthrough-signed.
+  --allow-embedded-files         Keep the embedded files and file
+                                 attachments of the input (section 4.4).
+                                 The engine carries them as inert data and
+                                 never opens them. Every other active
+                                 content is still removed. Default: off
+                                 (strip code embedded-file).
+  --password-file PATH           Read password from file. There is no
+                                 password flag, because argv is visible to
+                                 other processes. The env var
+                                 HANKPDF_PASSWORD also works. The CLI
+                                 removes it from its environment before it
+                                 starts a child process, so no encoder,
+                                 OCR or qpdf child gets the password. A
+                                 password file that the CLI cannot read
+                                 gives exit 40. --password-file wins over
+                                 the env var.
 
 Verifier (content-drift gate):
   --verify                       Enable the content-drift verifier (off by
-                                 default since v0.0.x). Re-rasterizes the
-                                 output, re-runs OCR, compares against
-                                 input. Adds ~2-5 s/page. Use for clinical /
-                                 legal / archival runs where post-hoc
-                                 content-preservation proof matters. Drift
+                                 default). Compares the output render and OCR with the input.
+                                 Drift
                                  behavior is controlled by --accept-drift
-                                 (default: abort).
+                                 (default: abort). Drift stops the run with
+                                 exit 20 in every mode, fast mode too, unless
+                                 --accept-drift is set. With --verify, the
+                                 page quality floor applies (section 8.5).
   --skip-verify                  Hidden alias for the default behavior
                                  (verifier skipped). Retained as a no-op for
                                  backward compatibility.
   --accept-drift                 Write the output PDF even if the
                                  content-preservation verifier flags drift.
-                                 Keeps the full-quality (300 DPI source)
-                                 pipeline, unlike --mode fast which also
-                                 lowers DPI. Drift is recorded in
-                                 report.warnings. Use only after visually
-                                 verifying the output.
+                                 Drift is recorded in report.warnings. Use
+                                 only after visually verifying the output.
 
 Per-page MRC gate:
   --per-page-min-image-fraction FLOAT  Default: 0.30. Per-page threshold on
                                  image_xobject_bytes / page_byte_budget.
-                                 Pages below this fraction are emitted
-                                 verbatim into the output PDF (no rasterize,
-                                 no compose, no verify); pages at or above
-                                 go through the full MRC pipeline. When NO
-                                 page meets the threshold, the whole-doc
-                                 passthrough shortcut returns the input
-                                 bytes unchanged with status="passed_through"
-                                 and warning passthrough-no-image-content.
-                                 Set to 0.0 to disable the gate (force every
-                                 page through the pipeline). The gate is
-                                 also disabled by --re-ocr, --strip-text-layer,
-                                 --legal-mode, and --verify (see §4.1b).
+                                 Pages below this fraction take the
+                                 in-place path (no rasterize: only their
+                                 image streams are recompressed where they
+                                 sit); pages at or above are MRC-worthy.
+                                 There is no whole-document shortcut: the
+                                 min-ratio floor decides if the output is
+                                 returned.
+                                 Set to 0.0 to call every page MRC-worthy.
+                                 --re-ocr, --strip-text-layer,
+                                 --force-monochrome, --legal-mode and
+                                 --verify also call every page MRC-worthy
+                                 (see section 4.1b).
+
+Passthrough floors:
+  --min-input-mb FLOAT       Default: 0 (off). Return the input unchanged
+                             when it is smaller than this many MB (report
+                             warning passthrough-min-input-mb).
+  --min-ratio FLOAT          Default: 1.5. Return the input unchanged when
+                             the achieved ratio is below this (report
+                             warning passthrough-ratio-floor). 0 turns
+                             the floor off.
 
 Selection:
   --pages SPEC               Restrict processing to a subset of pages.
@@ -340,43 +518,72 @@ Selection:
                              pages and ranges, e.g. '1,3-5,10' or '1-3' or
                              '5'. Output PDF contains only the selected
                              pages in their original order. Useful for
-                             smoke tests. A single range is capped at
-                             1,000,000 pages to prevent DoS via
-                             set(range(1, 10**11)).
+                             smoke tests. A single range accepts at most 1,000,000 pages.
 
 Limits:
-  --max-pages INT
-  --max-input-mb FLOAT       Default: 2000.
+  --max-pages INT            Default: 10000. Refuse an input with more
+                             pages (exit 12).
+  --max-input-mb FLOAT       Default: 250. Refuse a larger input (exit 12).
+                             The size limit applies to files and stdin.
   --max-workers INT          Per-page parallelism. 0 (default) = auto
-                             (cpu_count-2, min 1). 1 = serial. N>1 =
-                             exactly N workers. Each worker gets its own
-                             single-page PDF slice, never the whole
-                             source.
+                             (cpu_count-1, min 1). 1 = one worker
+                             process: the pages go to it one after the
+                             other. N>1 = at most N worker processes.
+                             Every page job runs in a worker process
+                             (section 9). The engine lowers the
+                             count when the memory budget is too small
+                             (report warning
+                             workers-reduced-for-memory-N-to-M). Each
+                             worker gets its own single-page PDF slice,
+                             never the whole source.
   --max-worker-memory-mb INT Per-page worker memory cap in MB. Default
                              (when not set) is computed as
-                             min(max(8 GB, 16 × input_size), 16 GB) and
+                             min(max(8 GB, 16 x input_size), 16 GB) and
                              then clamped by an aggregate-envelope check
                              against psutil.virtual_memory().available
-                             × 0.7 / n_workers. If the requested cap ×
-                             n_workers would exceed 70% of host RAM at
-                             startup, compress() raises
-                             HostResourceError → exit 19
-                             ([E-HOST-RESOURCE]). Workers self-apply the
-                             cap on init via RLIMIT_AS (Linux/macOS) or a
-                             Job Object (Windows). A parent-side psutil
-                             RSS watchdog runs as a redundant backstop
-                             with cooperative shutdown — workers check a
-                             shared mp.Event at safe-write boundaries
-                             (NOT psutil.Process.terminate() mid-write).
-                             Pass 0 to disable the cap entirely (escape
-                             hatch for tests / hosts without setrlimit
-                             support).
+                             x 0.7 / n_workers. When one worker cannot get
+                             256 MB, compress() raises HostResourceError,
+                             exit 19 ([E-HOST-RESOURCE]). Workers
+                             self-apply the cap on init via RLIMIT_AS
+                             (Linux; macOS refuses it) or a Job Object
+                             (Windows). Before each page raster the
+                             engine compares its memory model with the
+                             cap and does not make a raster over it
+                             (section 9). A parent-side watchdog
+                             measures each worker every 0.5 s: over the
+                             cap it sets a shared event, so the workers
+                             stop at the next safe-write boundary, and
+                             it kills a worker that is still over the
+                             cap at the next sample. Pass 0 to disable
+                             the cap, the raster guard and the watchdog
+                             (escape hatch for tests).
+  --per-page-timeout-seconds INT
+                             Default: 120. Wall-clock budget of one page
+                             (render, OCR, compose, verify). With more
+                             than one worker the set of pages has this
+                             budget x pages. On overrun the engine stops
+                             every worker process of the run and its
+                             subprocesses (section 9), and the run
+                             fails with E-TIMEOUT-PER-PAGE (exit 30).
+  --total-timeout-seconds INT
+                             Default: 1200. Wall-clock budget of the whole
+                             run. No wait on the page jobs is longer than
+                             what is left of it, and it is also checked
+                             between phases. On overrun the engine stops
+                             the workers in the same way, and the run
+                             fails with E-TIMEOUT-TOTAL (exit 30).
 
 Reporting:
   --report {text,json,jsonl,none}  Default: text.
   --quiet                          Suppress non-error output (also
                                    suppresses tqdm progress bars and
-                                   per-chunk write lines).
+                                   per-chunk write lines). The warnings
+                                   about removed data and stale chunk
+                                   files still print (section 8.5.1).
+  --correlation-id ID              Stamp this id onto the report and every
+                                   stderr line. Format:
+                                   [A-Za-z0-9._:-]{1,64}. Default: a fresh
+                                   UUID4 hex. A bad value exits 40.
 
 Meta:
   -h, --help
@@ -390,8 +597,8 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 
 | Code | Meaning | Script action |
 |---|---|---|
-| 0 | Compressed, verifier passed (or verifier skipped) | Upload output |
-| 2 | No-op: input already small enough (below `--min-input-mb` or ratio below `--min-ratio`) — OR argparse-level validation failure (see note below) | Upload input unchanged (success case); fix invocation (argparse case) |
+| 0 | Compressed, verifier passed (or verifier skipped, or `--accept-drift` kept an output that the verifier refused: stderr `W-VERIFIER-FAILED`) | Upload output |
+| 2 | No-op: input already small enough (below `--min-input-mb` or ratio below `--min-ratio`). The process exits 0 today (see the known defect below); the report carries 2 | Upload input unchanged |
 | 10 | Refused: encrypted, no password | Prompt user or pass-through |
 | 11 | Refused: digitally signed, no invalidate flag | Pass-through original |
 | 12 | Refused: oversize (`--max-pages` or `--max-input-mb`) | Pass-through, alert ops |
@@ -399,57 +606,45 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 | 14 | Refused: malicious (resource-cap exceeded in sandbox) | Quarantine, alert security |
 | 15 | Refused: certifying signature (/Perms/DocMDP), requires stricter opt-in | Pass-through; never silently override |
 | 16 | Refused: decompression bomb (pixel-count cap exceeded) | Quarantine, alert security |
-| 20 | Verifier failed — content drift detected | Do NOT upload output; keep original |
-| 30 | Engine internal error | Retry; then fall back to original |
-| 40 | Invalid CLI usage (caught after parse: missing INPUT/-o, unreadable password file, out-of-range `--pages`, empty `--pages` set, stdout chosen with multi-page image export) | Fix invocation |
-| 2xx | Reserved for transient failures (network, license server, etc.); not used by the local CLI today | Retry with exponential backoff |
+| 17 | `E-ENV-MISSING`: a native dependency is missing or below the supported floor | Run `hankpdf --doctor` |
+| 18 | `E-MEM-CAP`: a per-page worker exceeded its memory cap | Retry with fewer `--max-workers` |
+| 19 | `E-HOST-RESOURCE`: one worker cannot get the 256 MB minimum memory cap | Free memory, then retry |
+| 20 | Verifier failed: content drift detected | Do NOT upload output; keep original |
+| 30 | Engine internal error, a timeout, or a failed output write (`E-OUTPUT-WRITE`). An exception that no handler of the CLI expected gives one `E-ENGINE-ERROR` line with its class and its place in hankpdf, and exit 30: no input gives a traceback and exit 1 | Retry; then fall back to original |
+| 40 | Invalid CLI usage (a refused parse: an unknown flag, a refused flag value, an extra argument; or caught after parse: missing INPUT/-o, unreadable password file, out-of-range `--pages`, empty `--pages` set, stdout chosen with multi-page image export, a bad `--correlation-id`, `--legal-mode` or `--target-pdfa`, which are not built, a file name that the CLI makes from `-o` and that is the input file, an input file that the CLI cannot read, `--pages` that selects a subset of a signed document with `--preserve-signatures`) | Fix invocation |
+| 2xx | Reserved for transient failures; not used by the local CLI today | Retry with exponential backoff |
 
-Additional codes (added in v0.3.0):
+**Known defect: passthrough exits 0.** A passthrough report carries `exit_code: 2` and `status: "passed_through"`, but the CLI process exits 0 (`hankpdf/cli/main.py`, the last `return EXIT_OK` of `main()`). Until that is fixed, read `status` in the `--report json` output to tell a passthrough from a compressed output.
 
-- `17` — `E-ENV-MISSING`: a native dependency is missing or below the
-  supported floor. Run `hankpdf --doctor` for the full report.
-- `18` — `E-MEM-CAP`: a per-page worker exceeded its memory cap.
-- `19` — `E-HOST-RESOURCE`: insufficient host memory for the requested
-  worker count × cap. Reduce `--max-workers` or free memory.
 
-**Note on argparse-level exit 2.** Flag values that fail argparse's own type validation — most notably `--image-dpi` outside the `[1, 1200]` range — exit with code `2` via argparse's built-in error handling, NOT via our `EXIT_USAGE = 40`. This is an intentional departure from the numeric contract: wrapping argparse to convert its `ArgumentTypeError` into exit 40 would require us to intercept `parse_args()` error handling, which would also suppress argparse's auto-generated help/usage output on malformed flags. Script authors who branch on exit codes should treat `2` as either "passthrough success" or "argparse rejected a flag value" and disambiguate via stderr (argparse writes `hankpdf: error: …` on the failure path).
+Invalid arguments produce a coded usage error (exit 40).
 
 ### 2.3 JSON report schema
 
-`--report json` writes one object to stdout; `--report jsonl` writes one object per line (for batch mode).
+`--report json` and `--report jsonl` both write the `CompressReport` (section 1.1) as one JSON object on one line: `json.dumps(dataclasses.asdict(report))`. The object goes to stdout, or to stderr when the output PDF goes to stdout (`-o -`).
+
+When the output goes to files, the report describes the files that the CLI wrote, and the object has one more key, `output_files`:
+
+- `output_files`: one entry per written file, in order: `{"bytes": N, "sha256": "<hex>", "pages": [1, 2]}`. `pages` are the 1-based numbers of the pages of the output document in that file. An entry holds no file name; the sidecar (section 6) has the names.
+- `output_bytes`: the sum of the bytes of the written files. `ratio` is `input_bytes` divided by it.
+- `output_sha256`: the SHA-256 of the one written file. When the run wrote more than one file (the chunks of `--max-output-mb`), it is the SHA-256 of their `sha256sum` lines in chunk order: `sha256sum doc_001.pdf doc_002.pdf | sha256sum` in the output directory gives the same value.
+- `strips` also holds the strip codes of the split, summed over the chunks (for example `acroform-6` when each of 6 chunks lost the form-field tree).
+- `warnings` also holds the warnings of the write: `chunks-over-cap-N`, `removed-page-resources-may-remain-N` of the chunks, and `output-not-encrypted` for the chunks of an encrypted output.
+
+For example, a consumer can select these fields from the report:
 
 ```json
-{
-  "schema_version": 5,
-  "input": "chart-2026-04-21.pdf",
-  "output": "chart-2026-04-21.compressed.pdf",
-  "status": "ok",
-  "exit_code": 0,
-  "input_bytes": 818365952,
-  "output_bytes": 6291456,
-  "ratio": 130.1,
-  "pages": 212,
-  "wall_time_ms": 94321,
-  "engine": "mrc",
-  "engine_version": "1.4.2",
-  "verifier": {
-    "status": "pass",
-    "ocr_levenshtein": 0.004,
-    "ssim_global": 0.975,
-    "ssim_min_tile": 0.94,
-    "digit_multiset_match": true,
-    "structural_match": true,
-    "failing_pages": [],
-    "color_preserved": true
-  },
-  "warnings": ["page-47-skipped-small-print", "pages-skipped-verbatim-3"],
-  "strips": ["/JavaScript", "/OpenAction"],
-  "input_sha256": "3a7b...",
-  "output_sha256": "9f2c...",
-  "reason": null,
-  "pages_skipped_verbatim": [12, 47, 88]
-}
+{"schema_version": 6, "status": "passed_through", "signature_state": "passthrough-preserved"}
 ```
+
+In-place fields (schema 6):
+
+- `images_replaced_in_place`: the number of source image objects whose streams the in-place path replaced. An image that many pages share counts once.
+- `bytes_saved_in_place`: the stream bytes that these replacements saved, before the structural save.
+- `image_skip_reasons`: for each image that the in-place path considered and did not replace, one count under a reason code. The codes are a closed set of kebab-case names (`hankpdf.engine.inplace.KEEP_REASONS`); they hold no text from the input. The set: `jbig2-input`, `jpx-input`, `unsupported-filter`, `unsupported-ccitt-parameters`, `jpeg-color-transform-parameter`, `unsupported-bit-depth`, `indexed-colour-space`, `separation-colour-space`, `lab-colour-space`, `unsupported-colour-space`, `non-default-decode`, `colour-key-mask`, `attached-mask`, `inline-image`, `over-pixel-limit`, `invalid-image-dictionary`, `decoded-size-mismatch`, `decode-error`, `encode-error`, `jpeg-at-target-quality`, `quality-floor-not-met`, `not-smaller`, `render-check-failed`, `jbig2-unavailable`, `jbig2-encode-failed`, `smask-unsupported`, `smask-shared`, `image-used-as-mask`, `source-mismatch`, `resource-walk-limit`, `unsupported-filter-chain`, `header-size-mismatch`, `render-proof-empty`, `page-check-refused`, `shared-with-unchanged-page`, `shared-reach-unknown`, `page-image-limit`, `document-record-limit`.
+- Replacement codes are not in the report. The worker records one on each image that it replaces (`ImageUpdate.reason`, the `REPLACE_*` constants of `hankpdf/engine/inplace.py`): `jpeg-requantised` (an existing JPEG at a lower quality), `jpeg-downsampled` (a JPEG at a lower resolution), `lossless-to-jpeg` (a lossless image that became JPEG), `lossless-redeflated` (a lossless image that stays lossless, deflated again or downsampled), `lossless-to-indexed` (a lossless image with at most 256 colours, written as an Indexed image; lossless), `lossless-to-quantised-indexed` (a lossless RGB image quantised to at most 256 colours under the guard, written as an Indexed image), and `bitonal-to-jbig2` (a 1-bit image that became lossless JBIG2). The variant catalog of the reader matrix uses them as names.
+- `mrc_below_quality_floor`: image-only pages whose MRC page was below the page quality floor: how many took the in-place result (`in_place`) and how many stayed unchanged (`verbatim`). The floor applies only when the verifier runs (`skip_verify=False`); without verification (the default) this is `{}`.
+- `candidate_wins`: on the pages where the worker planned both the in-place and the MRC result (image-only pages that are not bitonal, and in fast mode pages with visible marks), the final number of pages won by `in_place`, `mrc`, or `verbatim`. A page that kept its original image after the shared-image vote counts as `verbatim` (ARCHITECTURE.md section 4.3).
 
 ### 2.4 Streaming
 
@@ -457,117 +652,79 @@ Additional codes (added in v0.3.0):
 cat input.pdf | hankpdf - -o - > output.pdf
 ```
 
-- Input stdin requires `stdin` to be seekable OR the full input must fit in a tmpfs buffer (we buffer up to `--max-input-mb`).
-- Output stdout is valid only if report format is `none` or `json` (JSON goes to stderr in that case).
+- The CLI reads all of stdin into memory before it starts.
+- With `-o -`, stdout carries only the PDF bytes. The report (in any `--report` format) and every warning go to stderr. `--max-output-mb` does not split a stdout output (warning `W-MAX-OUTPUT-MB-STDOUT`).
+- When a write to stdout fails (for example, the reader closes the pipe), the CLI prints one `E-OUTPUT-WRITE` line that names "standard output" and exits 30. This applies to the PDF, a single image, the report, `--version` and `--doctor`. When only the report write fails, the output files are complete.
 
 ### 2.5 Batch mode
 
-```bash
-hankpdf --in-dir ./in --out-dir ./out --jobs 4 --report jsonl
-```
+Batch mode is not built. The CLI takes one input and writes one output. To compress a directory, run one `hankpdf` process per file, for example with `find` or a shell loop, and use `--report jsonl` to collect one report line per file.
 
-- Mirrors directory structure.
-- Emits one JSONL line per input on stdout.
-- Returns exit 0 if every file returned 0/2; otherwise exit 1 and JSONL entries record individual exit codes.
+## 3. (Reserved: the CLI is the only user-facing surface)
 
-## 3. (Reserved — CLI is the only user-facing surface)
+There is no GUI for HankPDF. The CLI (section 2) and Python API (section 1) are the only surfaces the user sees. Users who want drag-drop integration can add `hankpdf` to their OS's "Open with" list themselves (Windows Explorer "Send To", macOS Automator / Shortcuts, Linux `.desktop` files). Those are user-configured shell conveniences, not product features we ship.
 
-There is no GUI for HankPDF. The CLI (§2) and Python API (§1) are the only surfaces the user sees. Users who want drag-drop integration can add `hankpdf` to their OS's "Open with" list themselves — Windows Explorer "Send To", macOS Automator / Shortcuts, Linux `.desktop` files. Those are user-configured shell conveniences, not product features we ship.
+## 4. Document structure and input policies
 
-## 4. Weird-PDF taxonomy: detection + policy
-
-Complete enumeration of classes and the policy each receives.
-
-| Class | Detection | Policy | Exit code (if CLI) |
-|---|---|---|---|
-| Encrypted (user password) | `pikepdf.PasswordError` without key | If `options.password`: decrypt; else refuse with `EncryptedPDFError` | 10 |
-| Encrypted (owner password only) | Encrypted but opens without password | Proceed (owner-only doesn't gate access) | 0 |
-| Encrypted (certificate/public-key) | `/Encrypt` `/Filter /Adobe.PPKLite` | Refuse: pass-through | 11 |
-| Digitally signed | `/AcroForm /SigFlags` bit 1, or `/Sig` fields | Refuse unless `--allow-signed-invalidation`; audit-log invalidation | 11 |
-| Corrupt xref | qpdf repair warnings on open | Auto-repair; log; re-hash content; proceed | 0 |
-| Linearized | `/Linearized` dict at file start | Delinearize, recompress, re-linearize via qpdf `--linearize` | 0 |
-| Layered (OCGs) | `/OCProperties` present | Preserve layers; compress per-layer images | 0 |
-| Tagged PDF | `/StructTreeRoot` + `/MarkInfo /Marked true` | Preserve tags; pass-through unless user opts in via `mode=fast` | 0 |
-| Already contains JBIG2 | Any stream filter `/JBIG2Decode` | Never re-decode outside sandbox; pass through stream opaquely | 0 |
-| Form XObjects (`/Type /XObject /Subtype /Form`) | pikepdf object walk | Preserve as-is; don't rasterize | 0 |
-| CMYK content | Image `/ColorSpace /DeviceCMYK` or ICC | Preserve CMYK in output (legal color fidelity) | 0 |
-| Unusual rotation | `/Rotate` 90/180/270 | Preserve metadata; never pre-rotate pixels | 0 |
-| Huge page (>200"×200") | `/MediaBox` dimensions | Rasterize at adaptive DPI; cap pixel count 100 MP/page; refuse >100 MP | 12 |
-| PDF/A-1b/2b/2u input | XMP `pdfaid:part` + `pdfaid:conformance` | Preserve or strengthen level; refuse if we can't meet same level | 13 |
-| PDF/A-3 with embedded files | `pdfaid:part=3` + `/EmbeddedFiles` | Refuse unless `--allow-embedded-files`; log each embedded file SHA-256 | 12 |
-| Contains `/JavaScript`, `/JS` | Object walk | Strip; log to sidecar manifest | 0 |
-| Contains `/OpenAction`, `/AA` | Object walk | Strip; log to sidecar manifest | 0 |
-| Contains `/Launch` | Object walk | Strip; log to sidecar manifest | 0 |
-| Contains `/EmbeddedFiles` | Name tree | Strip unless `--allow-embedded-files`; log to sidecar manifest | 0 |
-| Contains `/RichMedia` or `/3D` | Annotation `/Subtype` | Strip; log to sidecar manifest | 0 |
-| Contains `/GoToR` with external URI | Action object | Strip; log to sidecar manifest | 0 |
-| Malicious (JBIG2 bomb, xref loop, recursive forms) | Sandbox resource cap tripped | SIGKILL the worker child; `MaliciousPDFError` | 14 |
-| Already aggressively compressed (DCT quality <40) | Heuristic on existing image streams | Return input unchanged; status=`passed_through` | 2 |
-| Oversize input (> `max_input_mb` or `max_pages`) | Size check before triage | Refuse; `OversizeError` | 12 |
-| Decompression bomb (pixel-count cap exceeded) | Total pages × page dims × bit depth > configured cap, OR Pillow raises `DecompressionBombError` on decode | Refuse; `DecompressionBombError`; quarantine | 16 |
-| Hybrid xref (`/XRefStm`) | Trailer has `/XRefStm` entry | Proceed; log warning — qpdf silently ignores `/Prev` chains inside xref streams (historical revisions lost) | 0 |
-| Chained incremental updates | Multiple `%%EOF` + `startxref` sections | Proceed; count revisions; log "collapsed N revisions" to sidecar manifest (audit trail impact) | 0 |
-| `/Metadata` points to non-stream object | `type(pdf.Root.Metadata) != Stream` (pikepdf #349, #568 class) | Swallow with try/except; treat as "no XMP available"; never crash verifier | 0 |
-| PDF 2.0 input | `%PDF-2.0` header + `/Version /2.0` in catalog | Proceed; log; downgrade to 1.7 for output; warn that PDF 2.0-only features (associated files, namespaces, enhanced tags) are discarded | 0 |
-| `/Perms` (permission signature) present | `trailer.Encrypt.Perms` present | Proceed with owner decrypt; log "removed permission signature" to sidecar manifest | 0 |
-| AcroForm with `/CO` calculation order + JavaScript | Walk `/AcroForm/CO`; scan `/AA`/`/A`/`/JS` | If stripping JS: flatten calculated fields to current displayed value (do not leave form blank); log | 0 |
-| Non-rectilinear `/Rotate` (not 0/90/180/270) | `/Rotate` not in {0,90,180,270} | Treat as malformed; clamp to nearest valid or reject | 13 |
-| `/Length` disagrees with actual stream bytes on page `/Contents` | Read-and-compare during triage | qpdf repairs silently; log every occurrence to sidecar manifest for audit | 0 |
-| Known-bad producer fingerprint | Scan `/Info /Producer` against list (Canon iR MF64x, HP M29w, Brother ADS, Kyocera TASKalfa, Ricoh Aficio 2232, eCopy ShareScan) | Route to high-caution mode: sandbox stricter, force deterministic ID, run extra qpdf --check validation | 0 |
-| `qpdf --check` warnings while pikepdf opens clean | Run qpdf --check side-channel; compare warning count | Proceed; log full warning set to sidecar manifest; add to verifier scrutiny | 0 |
-| Certifying signature (DocMDP) | `/AcroForm/SigFlags` bit 1 + `/Perms/DocMDP` present | Refuse by default; require separate `--allow-certified-invalidation` flag (stricter than regular signature opt-in) | 15 |
-| Pages with missing `/Contents` (empty page) | Page object walk | Proceed; don't error (common in driver-buggy MFP output) | 0 |
-| Already-optimized input (own-output or similar MRC) | Image XObjects contain existing `/JBIG2Decode` + `/SMask` pattern, OR DCT quality heuristic <40 | Pass-through (status=`passed_through`, exit 2); re-processing inflates size | 2 |
-| Huge `/ObjStm` (> 10,000 objects in single ObjStm) | ObjStm size walk | Refuse as resource-bomb candidate | 14 |
-| Filename contains non-NFC Unicode | Unicode normalization check at ingest | Normalize to NFC; log `filename_renormalized` counter (macOS NFD → Linux NFC silent data-loss class) | 0 |
+Signature handling is explicit. The default refuses a signed input. To keep the signature, request passthrough of the complete original. To rewrite a signed file, permit signature invalidation explicitly. Certifying signatures require their own opt-in.
 
 ### 4.1b Per-page MRC gate
 
-Before the parallel page split, every page is scored on a cheap stream-length signal: `image_xobject_bytes / page_byte_budget`, where `page_byte_budget = len(content_stream) + sum(/XObject /Image /Length) + sum(/XObject /Form /Length)`. Pages at or above `--per-page-min-image-fraction` (default `0.30`) go through the full MRC pipeline; pages below are emitted verbatim into the output PDF (no rasterize, no classify, no compose, no verify).
+Pages that meet the image-content threshold can be rebuilt from separate ink, picture and background layers. Pages with native content can keep their drawing commands and recompress eligible images in place. Pages with no smaller suitable candidate retain their original content.
 
-When **no** page meets the threshold, `compress()` returns the input bytes unchanged via the whole-doc passthrough shortcut: `status="passed_through"`, `exit_code=2`, warning `passthrough-no-image-content`, and `pages_skipped_verbatim=()` (empty — there's nothing to skip when the whole doc is the passthrough).
+### 4.4 Assembly and the strip log
 
-On partial runs, `pages_skipped_verbatim` carries the 0-indexed page indices of skipped pages and the aggregate warning `pages-skipped-verbatim-N` is emitted, where N is the count.
+Assembly keeps supported page annotations and navigation and adjusts destinations for a page selection. Removing or rebuilding pages can also remove form or tag structures. The report lists changes in `strips` as a name and count. Page selection is a document editing operation. It does not provide redaction. When a resource could not be pruned, the report includes `removed-page-resources-may-remain-N`.
 
-**Disable conditions.** The gate is bypassed (every page goes through the full pipeline) when any of:
-
-- `--re-ocr` (force Tesseract on every page)
-- `--strip-text-layer` (explicit text removal request)
-- `--legal-mode` (CCITT G4 / archival profile — every page must be re-encoded)
-- `--verify` (verifier needs full-pipeline output to compare against; otherwise synthetic per-page verdicts would pollute the aggregate metrics)
-- `--per-page-min-image-fraction 0.0` (threshold meets every page)
-
-**Conservative bias.** The classifier walks each page's *direct* `/Resources/XObject` dict only. Image bytes inside Form XObject sub-resources are NOT counted (no recursive walk), and resources inherited from the parent `/Pages` tree are NOT consulted. Both biases push toward conservatism (more pages routed to MRC), which is the safe direction — the gate is a pre-filter, not a verifier.
-
-The gate is the union of two early-exit signals that previously lived only at the whole-doc level: the legacy "no image content" passthrough (now collapses naturally to "every page below threshold"), and the per-page MRC selection (skip individual text pages within a mixed doc). See `hankpdf/engine/page_classifier.py` and `docs/superpowers/specs/2026-04-27-per-page-selective-mrc-design.md`.
-
-### 4.4 Strip log format
-
-Each strip is recorded in `report.strips` as a stable enum name:
-
-```
-/JavaScript
-/OpenAction
-/AdditionalActions
-/Launch
-/EmbeddedFiles
-/RichMedia
-/3DAnnotation
-/GoToR-External
-/PrinterMark
-```
+| Strip code or family | Related suffixes |
+|---|---|
+| `open-action` |  |
+| `additional-actions` |  |
+| `javascript-action` |  |
+| `action-removed-<type>` | `gotor`, `gotoe`, `gotodp`, `launch`, `thread`, `sound`, `movie`, `hide`, `submitform`, `resetform`, `importdata`, `setocgstate`, `rendition`, `trans`, `goto3dview`, `richmediaexecute`, `other`, `action-removed-malformed` |
+| `named-action-other` |  |
+| `uri-action-unsafe-scheme` |  |
+| `goto-action-invalid-destination` |  |
+| `action-key-removed` |  |
+| `action-chain-removed` |  |
+| `embedded-file` |  |
+| `file-reference` |  |
+| `filespec-key-removed` |  |
+| `related-files` |  |
+| `external-stream-data` |  |
+| `reference-xobject` |  |
+| `output-profile-reference` |  |
+| `name-tree-<name>` | `ap`, `pages`, `templates`, `ids`, `urls`, `alternatepresentations`, `renditions`, `other`, `name-tree-dests`, `name-tree-embeddedfiles`, `name-tree-javascript`, `embedded-file`, `javascript-action` |
+| `annotation-removed-<subtype>` | `fileattachment`, `sound`, `movie`, `screen`, `printermark`, `trapnet`, `projection`, `richmedia`, `other`, `malformed` |
+| `link-destination-removed` |  |
+| `destination-removed` |  |
+| `outline-item-removed` |  |
+| `outline-destination-removed` |  |
+| `outline-removed` |  |
+| `page-labels` |  |
+| `metadata-unreadable` |  |
+| `page-beads` |  |
+| `page-dpart` |  |
+| `recomposed-page-<key>` | `thumb`, `pieceinfo`, `structparents`, `group` |
+| `dead-reference` |  |
+| `dead-object-in-use` |  |
+| `shared-object-copied` |  |
+| `widget-parent-removed` |  |
+| `struct-tree`, `mark-info` |  |
+| `acroform`, `xfa` |  |
+| `catalog-<key>` | `threads`, `uri`, `spiderinfo`, `pieceinfo`, `perms`, `legal`, `requirements`, `collection`, `needsrendering`, `dss`, `af`, `dpartroot`, `names`, `metadata`, `dests`, `other` |
 
 ## 5. Canonical input hash (exposed for caller use)
 
-HankPDF computes a canonical-content hash of every input and includes it in the `CompressReport` / sidecar manifest. Callers who run HankPDF in a pipeline can use this for dedup, caching, or audit. HankPDF itself stores nothing and does no caching.
+HankPDF computes a canonical-content hash of every input and includes it in the `CompressReport`. Callers who run HankPDF in a pipeline can use this for dedup, caching, or audit. HankPDF itself stores nothing and does no caching.
 
 ### 5.1 Canonicalization
 
 1. Open input with pikepdf.
 2. Remove `/ID` from trailer.
-3. Remove `/Info /CreationDate`, `/Info /ModDate`.
+3. Remove `/Info /CreationDate`, `/Info /ModDate`, `/Info /Producer` and `/Info /Creator`. An `/Info` that is not a dictionary (a number, a name, an array, a string) is malformed and reads as absent.
 4. Strip XMP fields: `xmp:CreateDate`, `xmp:ModifyDate`, `xmp:MetadataDate`, producer strings.
-5. Re-serialize with pikepdf's deterministic object output mode (stable object numbering, lexicographic key ordering in dictionaries, no compression of cross-reference stream metadata).
+5. Re-serialize through the save helper (`hankpdf/engine/_save.py`): a deterministic id, no stream decode, and stream compression only when qpdf provably decodes no stream (ARCHITECTURE.md section 4.3).
 6. Hash the re-serialized bytes with SHA-256.
 
 ### 5.2 What this catches
@@ -577,37 +734,36 @@ HankPDF computes a canonical-content hash of every input and includes it in the 
 
 ### 5.3 Where it appears
 
-`CompressReport.canonical_input_sha256` and sidecar manifest `canonical_input_sha256` field. Caller decides what to do with it.
+`CompressReport.canonical_input_sha256`. Caller decides what to do with it. The hash is optional: when the canonical save fails on a malformed input, the value is `None` and `compress()` still returns its result.
 
-## 6. Sidecar manifest schema
+## 6. Sidecar files
 
-Written alongside every successful output as `<output-basename>.hankpdf.json`.
+The CLI writes one sidecar next to every file output: `{output_stem}_correlation.json` (`hankpdf/cli/main.py`, `_write_correlation_sidecar`). It maps the correlation id of the run to the input SHA-256, so an on-call can tie a log slice to an input without the input file name. A failed sidecar write prints a warning; the output stays. With `-o -` there is no sidecar.
 
 ```json
 {
-  "schema_version": 5,
-  "input_sha256": "...",
-  "canonical_input_sha256": "...",
-  "output_sha256": "...",
-  "engine": "mrc",
-  "engine_version": "1.4.2",
-  "compressed_at": "2026-04-21T17:35:00Z",
-  "compression": {
-    "input_bytes": 818365952,
-    "output_bytes": 6291456,
-    "ratio": 130.1,
-    "pages": 212
-  },
-  "strips": ["/JavaScript", "/OpenAction"],
-  "verifier": { /* VerifierResult */ },
-  "warnings": ["page-47-skipped-small-print"],
-  "source": {
-    "cli_version": "1.4.2",
-    "host_platform": "linux-x86_64",
-    "options": { /* redacted CompressOptions — no password */ }
-  }
+  "run_id": "<uuid4-hex>",
+  "started_at": "<iso-8601-utc>",
+  "build_info": { "version": "0.4.0", "git_sha": "?", "...": "..." },
+  "entries": [
+    {
+      "correlation_id": "<uuid4-hex>",
+      "input_sha256": "sha256:<hex>",
+      "input_size": 12345,
+      "exit_code": 0,
+      "output_path": "out.pdf",
+      "output_files": ["out.pdf"]
+    }
+  ]
 }
 ```
+
+- `started_at`: the time when `main()` started.
+- `output_files`: the name of every file that the run wrote, in order (the chunks of a split run).
+- `output_path`: the name of `-o` when the run wrote `-o` itself; `null` when the run wrote chunks, because `-o` is then not an output of the run (a file of that name can be the output of an earlier run).
+- A failed sidecar write prints `W-SIDECAR-WRITE-FAILED`.
+
+A full provenance manifest (`<output-basename>.hankpdf.json` with the strips, the verifier metrics and the redacted options) is planned and not built. `CompressOptions.emit_sidecar_manifest` is reserved for it; no code reads it yet. Until then, keep the `--report json` output: it carries the same data.
 
 ## 7. Error model
 
@@ -617,204 +773,175 @@ Written alongside every successful output as `<output-basename>.hankpdf.json`.
 CompressError
 ├── EncryptedPDFError
 ├── SignedPDFError
+│   └── CertifiedSignatureError
 ├── MaliciousPDFError
 ├── ContentDriftError
 ├── OversizeError
+├── DecompressionBombError
 ├── CorruptPDFError
-├── HostResourceError
-└── LicenseError
+├── EnvironmentError
+├── OcrTimeoutError
+├── PerPageTimeoutError
+├── TotalTimeoutError
+├── MemoryCapExceededError
+└── HostResourceError
+
+ValueError
+└── OptionConflictError
 ```
+
+`OptionConflictError` is an error of the call, so it is a `ValueError` and not a `CompressError`. `CompressOptions` raises it for `preserve_signatures` with `allow_signed_invalidation`. `compress()` raises it for an empty or out-of-range page selection, or a selection that leaves pages out of a signed input whose signature the options keep. The CLI exits with code 40 for it. The CLI does not catch any other `ValueError`.
 
 ### 7.2 Structured warning codes
 
-Emitted via `report.warnings` as stable string enums (never free-text).
+`report.warnings` carries stable kebab-case codes, never free text. Section 8.5 lists every code that the engine emits.
 
-```
-page-N-skipped-small-print
-page-N-ocr-low-confidence
-page-N-color-detected-in-monochrome-mode
-page-N-already-optimized
-xref-repaired
-strip-javascript
-strip-openaction
-strip-embedded-files
-signature-passthrough
-encrypted-owner-only
-pdfa-downgrade-refused
-```
 
-### 7.3 Human-readable messages
+## 8. Local diagnostics
 
-Displayed via CLI default report mode. Never includes PHI or filenames verbatim — always uses generic phrasing.
+Run `hankpdf --doctor` to inspect the native libraries and tools. Progress and diagnostics go to stderr. Filenames are represented by a short hash and file type. Collect `--report json` to retain build information, page decisions, verifier status and output hashes.
 
-| Error | Message |
-|---|---|
-| `EncryptedPDFError` | "This PDF is password-protected. Provide the password or keep the original." |
-| `SignedPDFError` | "This PDF has a digital signature. Shrinking would invalidate it. Keep original or confirm invalidation." |
-| `CertifiedSignatureError` | "This PDF carries a certifying signature (author-certified, DocMDP). Invalidating it carries stronger legal risk than an ordinary signature. Contact support before proceeding." |
-| `MaliciousPDFError` | "This PDF could not be processed safely. Please contact support with this reference code." |
-| `DecompressionBombError` | "This PDF's images are unusually large and could exhaust memory. Refusing to process for safety. Contact support with this reference code." |
-| `ContentDriftError` | "We couldn't compress this PDF without losing detail. Please keep the original." |
-| `OversizeError` | "This PDF is larger than we can process ({size} MB). Please split it first or contact support." |
-| `CorruptPDFError` | "This PDF appears damaged. Please re-scan or re-export it." |
-| `EnvironmentError` | "HankPDF environment check failed. Run `hankpdf --doctor` to see what's missing or out of date (e.g. qpdf must be ≥11.6.3 to avoid a known data-loss bug)." |
+### 8.5 Report warnings
 
-## 8. Local logging and diagnostics
+A page warning uses the 1-based page number for N. A job warning describes the whole document. An unchanged page can still contribute searchable text if OCR is requested. A passthrough returns the applicable input bytes. Check the verifier status independently of the ratio.
 
-HankPDF is a local tool. There is no metrics endpoint, no telemetry, no external log target. All observability is local-only and exists so the user (or a script wrapping HankPDF) can diagnose what happened on their own machine.
+- `passthrough-ratio-floor`
+- `passthrough-min-input-mb`
+- `passthrough-signed`
+- `passthrough-page-subset`
+- `removed-page-resources-may-remain-N`
+- `chunks-over-cap-N`
+- `output-not-encrypted`
+- `jbig2enc-unavailable-using-flate-fallback`
+- `workers-reduced-for-memory-N-to-M`
+- `ran-in-process-inline-below-N-pages`
+- `ran-in-process-triage-inline`
+- `ran-in-process-triage-worker-unavailable`
+- `worker-process-unavailable-ran-in-process`
+- `page-N-native-text-quality-poor-using-tesseract`
+- `watchdog-sample-errors-N`
+- `ran-in-process-thread-pool`
+- `worker-memory-cap-off`
+- `ran-with-test-page-hook`
+- `worker-own-session-failed`
+- `W-CAPS-UNAVAILABLE`, `W-CAPS-FAILED`, `W-WATCHDOG-DIED`
+- `page-N-raster-over-memory-cap-kept-in-place`
+- `page-N-kept-verbatim-not-smaller`
+- `flate-recompress-skipped-N`
+- `page-N-mrc-below-quality-floor-in-place-kept`
+- `page-N-mrc-below-quality-floor-kept-verbatim`
+- `object-streams-uncompressed-N`
+- `page-N-geometry-scan-cause-REASON`
+- `page-N-geometry-scan-incomplete-no-downsampling`
+- `pages-skipped-verbatim-N`
+- `page-N-jbig2-fallback-to-flate`
+- `page-N-jbig2-output-rejected-fallback-to-flate`
+- `page-N-mozjpeg-fallback-to-pillow`
+- `page-N-ocr-text-invalid-utf8-replaced`
+- `page-N-color-detected-in-monochrome-mode`
+- `page-N-too-many-ink-colours`
+- `page-N-anomalous-ratio-{N}x-safe-verify`
+- `page-N-small-print-kept-continuous-tone`
+- `page-N-too-many-picture-regions`
+- `page-N-geometry-scan-incomplete-using-mode-dpi`
+- `page-N-raster-too-small-kept`
+- `page-N-plan-below-renderer-kept`
+- `page-N-rebuilt-page-differs-kept`
+- `page-N-rebuilt-page-check-failed-kept`
+- `page-N-raster-too-small-accepted`, `page-N-plan-below-renderer-accepted`, `page-N-rebuilt-page-differs-accepted`, `page-N-rebuilt-page-check-failed-accepted`
+- `page-N-in-place-page-differs-kept-verbatim`
+- `page-N-in-place-page-check-failed-kept-verbatim`
+- `page-N-in-place-candidate-failed-verifier-rebuilt-page-used`
+- `page-N-native-text-not-copied-optional-content`
+- `page-N-optional-content-flattened`
+- `page-N-drawing-context-unknown-kept-verbatim`
+- `page-N-drawing-context-unknown-accepted`
+- `page-N-in-place-images-kept-shared`
+- `in-place-records-over-budget-N`
+- `in-place-shared-reach-unknown-images-kept`
+- `page-N-form-fields-kept-page-not-rebuilt`
+- `page-N-form-fields-kept-on-rebuilt-page-accepted`
+- `ocr-text-added-kept-pages-N`
+- `page-N-ocr-text-added-over-poor-native-text`
+- `page-N-ocr-text-not-added-page-kept-drawing-context-unknown`
+- `page-N-ocr-text-not-added-page-kept-raster-over-memory-cap`
+- `page-N-ocr-text-not-added-page-kept-no-words-found`
+- `page-N-ocr-text-not-added-page-kept-overlay-budget`
+- `page-N-ocr-text-not-added-page-kept-resources-unreadable`
+- `page-N-ocr-text-not-added-page-kept-contents-unreadable`
+- `page-N-ocr-text-not-added-page-kept-page-size-mismatch`
+- `ocr-text-not-added-passthrough-ratio-floor`
+- `ocr-text-not-added-pages-kept-N`
+- `bg-codec-jpeg2000-demoted-fast-mode`
+- `shared-objects-unknown-fast-pages-kept-in-place`
+- `verifier-skipped`
+- `verifier-fail-accept-drift-pages-{N}`
+- `forkserver-preload-failed-<ExceptionType>`
 
-### 8.1 CLI report
+#### 8.5.1 Stderr codes
 
-Every invocation emits a `CompressReport` (see §1.1). For CLI use, `--report {text|json|jsonl|none}` controls output format. Schema frozen in §2.3.
+The CLI includes a bracketed code on diagnostic lines. Warnings describe the output or a fallback. Errors describe the reason the invocation stopped.
 
-### 8.2 Logs (local only)
+- `W-MAX-OUTPUT-MB-IMAGE-MODE`
+- `W-MAX-OUTPUT-MB-STDOUT`
+- `W-OUTPUT-FORMAT-EXTENSION-OVERRIDE`
+- `W-CHUNKS-EXCEED-CAP`
+- `W-STALE-CHUNK-FILES`
+- `W-STALE-CHECK-FAILED`
+- `W-CHUNK-LINKS-REMOVED`
+- `W-CHUNK-STRUCTURE-REMOVED`
+- `W-CHUNK-RESOURCES-KEPT`
+- `W-SINGLE-CHUNK-OVERSIZE`
+- `W-OUTPUT-NOT-ENCRYPTED`
+- `W-SIDECAR-WRITE-FAILED`
+- `W-VERIFIER-SKIPPED`
+- `W-VERIFIER-FAILED`
+- `W-IMAGE-EXPORT-PARTIAL-FAILURE`
+- `W-PASSTHROUGH-SIGNED`
+- `W-MEM-RSS-WATCHDOG`
+- `W-CAPS-UNAVAILABLE`
+- `W-CAPS-FAILED`
+- `W-WATCHDOG-DIED`
+- `W-WORKER-PROCESS-UNAVAILABLE`
+- `E-INPUT-ENCRYPTED`
+- `E-INPUT-SIGNED`
+- `E-INPUT-CERTIFIED`
+- `E-INPUT-OVERSIZE`
+- `E-INPUT-CORRUPT`
+- `E-INPUT-MALICIOUS`
+- `E-INPUT-DECOMPRESSION-BOMB`
+- `E-INPUT-NOT-PDF`
+- `E-VERIFIER-FAIL`
+- `E-ENGINE-ERROR`
+- `E-TIMEOUT-PER-PAGE`
+- `E-TIMEOUT-TOTAL`
+- `E-OCR-TIMEOUT`
+- `E-ENV-MISSING`
+- `E-USAGE`
+- `E-MEM-CAP`
+- `E-HOST-RESOURCE`
+- `E-OUTPUT-WRITE`
 
-- Written to **stderr** by default; `--log-file PATH` redirects to a file; `--quiet` suppresses non-error lines.
-- Structured JSON when `--log-format json`; human-friendly single lines otherwise.
-- `INFO` default; `DEBUG` includes internal state (segmentation tile counts, codec choices).
-- **Content hygiene** (even though logs stay local, users who wrap HankPDF in their own pipelines will pipe logs elsewhere):
-  - Raw filenames, OCR text, PDF content, passwords, `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Producer` are never logged verbatim.
-  - Filenames appear as `sha1(basename)[:8]…basename[-8:]` in log lines. Implemented via `hankpdf.utils.log.redact_filename()`.
-  - CI lint rule bans `logger.info(f"...{filename}...")` and any log call with f-strings containing `path`, `filename`, `basename`, `producer`, `ocr_text`, `content`. Route everything through the `redact_*` helpers.
+## 9. Page workers
 
-### 8.3 Diagnostics (`--doctor`)
+The default configuration runs its initial structure probe and page processing in child processes, including when `max_workers=1`. Worker memory and time budgets apply to page rendering, OCR and compression. A host with less available memory can receive fewer workers than requested. Check the recorded memory cap, peak and warning codes when diagnosing a run.
 
-Prints environment sanity report and exits — never runs compression. Output includes:
-- HankPDF version + engine version
-- Python version + free-thread-build flag (should be "not built" for v1)
-- Platform, CPU count, physical memory
-- Tesseract version + tessdata pack SHA-256
-- qpdf version (must be ≥11.6.3)
-- pdfium binary revision from the bundled pypdfium2
-- OpenJPEG version (must be ≥2.5.4)
-- jbig2enc vendor commit hash
-- PIL `MAX_IMAGE_PIXELS` setting
-- Exit 0 if all floor checks pass; exit 41 if any fail (with the specific fix hint).
+### 9.3 Planning a raster
 
-### 8.4 Self-counters (local, opt-in)
+Before a page raster is allocated, the planner estimates worker memory as `200 MiB + 32 × RGB raster bytes`. RGB raster bytes are the pixel width times the pixel height times three. At 300 DPI a US Letter page is 2550 × 3300 pixels, so the estimate is about 970 MiB. With an explicit 768 MiB worker cap, a mandatory rebuild at that size is refused before rasterization. When the requested options permit a kept page, the engine may take the in-place path instead.
 
-By default, nothing persists between runs. Users who want to see cumulative stats across many runs can pass `--stats-file PATH`; HankPDF appends a JSONL entry per job to that file. This is **the user's file**, written only when they opt in. No rotation, no upload, no analytics.
+Four detailed synthetic images used for calibration produced worker peaks of 454, 898, 1760 and 2912 MiB. Those are observed peaks for individual inputs. Use the planner estimate for admission and the worker report for the memory observed on a particular run.
 
-### 8.5 Structured warning codes (emitted in CompressReport.warnings)
+Library programs that start worker processes should put their entry point under `if __name__ == "__main__":`. An environment that cannot start a worker may use in-process execution and report the reduced protection. Use process isolation and host-level limits when handling untrusted documents. The worker limit describes a worker, not the total size of a job.
 
-Phase 2b adds the following per-page and per-job counters / warnings:
+## 10. Build and native tools
 
-- `strategy_distribution{class="text_only"|"photo_only"|"mixed"|"already_optimized"}` — emitted by `compress()` once per page (see `CompressReport.strategy_distribution`). The `"already_optimized"` count comes from the per-page MRC gate (introduced in v4) and may be non-zero on partial-passthrough runs where some pages were copied verbatim from the input.
-- `passthrough-no-image-content` — emitted when every page in the input has image-byte-fraction below `min_image_byte_fraction` (default 0.30); whole-doc passthrough fires at the top of `compress()` and the input is returned unchanged. Co-emitted with `status="passed_through"`.
-- `pages-skipped-verbatim-N` — emitted when SOME but not all pages were copied verbatim (partial run). N is the count; the 0-indexed page numbers are in `report.pages_skipped_verbatim`. Status remains `"ok"` because the MRC pages produced real output.
-- `page-N-jbig2-fallback-to-flate` — emitted when jbig2enc errored on page N and compose fell back to flate. Distinct from `jbig2enc-unavailable-using-flate-fallback` (job-wide, emitted once up front when the jbig2 binary is missing).
-- `page-N-color-detected-in-monochrome-mode` — emitted when `force_monochrome=True` flattened a page that contained color content. `force-monochrome-discarded-color-on-N-pages` is the job-wide aggregate.
-- `page-N-text-only-demoted-to-mixed-color-detected` — emitted when classify_page routed a page to TEXT_ONLY but the channel-parity check detected color, forcing fallback to the MRC route.
-- `page-N-anomalous-ratio-{N}x-safe-verify` — emitted when per-page ratio exceeds 200× on a non-TEXT_ONLY page; the page's tile-SSIM floor is tightened to the `safe` threshold.
-- `bg-codec-jpeg2000-demoted-fast-mode` — emitted once per job when the user requested `bg_codec=jpeg2000` but `mode=fast` demoted it to JPEG for latency reasons.
-- `verifier-skipped` — emitted once per job when `options.skip_verify` is True (the default; also the `--skip-verify` / absence-of-`--verify` CLI path).
-- `verifier-fail-{accept-drift|fast-mode}-pages-[…]` — emitted when the verifier flagged drift but the job was configured to warn instead of abort (`options.accept_drift=True` or `options.mode="fast"`). Lists 1-indexed failing pages.
-- `forkserver-preload-failed-<ExceptionType>` — emitted when `set_forkserver_preload(["hankpdf.engine", …])` raises `ValueError` or `RuntimeError` (typically because a preloaded module instantiates multiprocessing objects at import time). Workers still function, but each re-imports the heavy module chain (numpy/cv2/pikepdf ~ 2-3 s each per worker). Exception-type suffix lets ops grep for the specific cause.
-
-#### 8.5.1 Stderr-only CLI warnings (not part of CompressReport.warnings)
-
-The CLI prints the following to **stderr** when `--quiet` is not set. These are human-readable diagnostics only; they are not appended to `CompressReport.warnings` (the CLI wraps `compress()` so these come from the CLI layer, not the library).
-
-Every stderr warning line starts with `[hankpdf] warning [CODE]:` and every stderr error line starts with `[hankpdf] error [CODE]:` so batch scripts can grep by code without depending on exact English wording:
-
-```
-grep -F "[W-CHUNKS-EXCEED-CAP]" job.log   # portable + stable across releases
-```
-
-Stable codes (see `hankpdf/cli/warning_codes.py` — the `CliWarningCode` Literal is the source of truth):
-
-- `W-MAX-OUTPUT-MB-IMAGE-MODE` — `--max-output-mb` is combined with an image-export format. The flag is PDF-only; image-export mode ignores it.
-- `W-MAX-OUTPUT-MB-STDOUT` — `--max-output-mb` is combined with `-o -` (stdout) AND the merged output exceeds the cap. Stdout can't be split; the merged bytes are emitted.
-- `W-OUTPUT-FORMAT-EXTENSION-OVERRIDE` — `--output-format` contradicts the `-o` file extension. The output-format flag wins.
-- `W-CHUNKS-EXCEED-CAP` — one or more emitted `{base}_NNN{ext}` chunks exceed `--max-output-mb` because an individual page is larger than the cap. Cannot be split further; emitted alone.
-- `W-STALE-CHUNK-FILES` — pre-existing `{base}_NNN{ext}` files with an index greater than the new chunk count remain in the output directory. The new run does NOT overwrite them (different indices). User must remove manually. **This warning is NOT suppressed by `--quiet`** — it affects correctness of downstream automation (cron jobs that glob `{base}_*.pdf`).
-- `W-SINGLE-CHUNK-OVERSIZE` — single-chunk output exceeds the `--max-output-mb` cap because the PDF contains a single oversize page. Cannot be split further; the oversize output was retained.
-- `W-VERIFIER-SKIPPED` — the content-preservation verifier was SKIPPED (default). Output was NOT content-checked against input. Use `--verify` to enable.
-- `W-VERIFIER-FAILED` — the verifier flagged drift but the job was configured to warn instead of abort (via `--accept-drift` or `--mode fast`).
-- `W-IMAGE-EXPORT-PARTIAL-FAILURE` — image-export mode failed mid-way through a multi-page export. Emitted alongside the list of pages written before the failure. Exit code depends on the underlying cause (`EXIT_MALICIOUS=14`, `EXIT_DECOMPRESSION_BOMB=16`, `EXIT_ENGINE_ERROR=30`).
-- `W-CHUNK-WRITE-PARTIAL-FAILURE` — chunk write failed mid-way (disk full / permission / path error). Exit code `EXIT_ENGINE_ERROR=30`.
-- `[W-PASSTHROUGH-SIGNED]` — signed input passed through verbatim
-  (`--preserve-signatures`).
-- `[W-MEM-RSS-WATCHDOG]` — RSS watchdog observed a worker exceeding the
-  cap; sets the shared cooperative-abort event so all in-flight workers
-  drain at the next safe-write boundary.
-- `[W-CAPS-UNAVAILABLE]` — platform has no memory-cap primitive (rare;
-  e.g., misconfigured Docker without `setrlimit` capability).
-- `[W-CAPS-FAILED]` — kernel rejected the cap call. Worker continues
-  without the cap; psutil watchdog still applies.
-- `[W-WATCHDOG-DIED]` — RSS watchdog thread died unexpectedly; the
-  per-worker memory cap was effectively unenforced for at least part
-  of the run. Re-run with reduced `--max-workers` if this fires.
-
-Refusal / failure error codes (`E-*` — tag `[hankpdf] error` lines):
-
-- `E-INPUT-ENCRYPTED` — input is encrypted and no password was supplied. Exit code `EXIT_ENCRYPTED=10`.
-- `E-INPUT-SIGNED` — input carries a digital signature; `--allow-signed-invalidation` not supplied. Exit code `EXIT_SIGNED=11`.
-- `E-INPUT-CERTIFIED` — input carries a certifying signature (`/Perms /DocMDP`); `--allow-certified-invalidation` not supplied. Exit code `EXIT_CERTIFIED_SIG=15`.
-- `E-INPUT-OVERSIZE` — input exceeds `--max-input-mb` or `--max-pages`. Exit code `EXIT_OVERSIZE=12`.
-- `E-INPUT-CORRUPT` — pikepdf / qpdf could not parse the input. Exit code `EXIT_CORRUPT=13`.
-- `E-INPUT-MALICIOUS` — input tripped a sandbox resource cap (JBIG2 bomb, xref loop). Exit code `EXIT_MALICIOUS=14`.
-- `E-INPUT-DECOMPRESSION-BOMB` — declared or rendered pixel count exceeds the decompression-bomb cap (~715 Mpx). Exit code `EXIT_DECOMPRESSION_BOMB=16`.
-- `E-INPUT-NOT-PDF` — input did not start with `%PDF-` magic bytes. Exit code `EXIT_CORRUPT=13` (reserved; emitted by future strict-magic-check path).
-- `E-VERIFIER-FAIL` — content-drift verifier aborted the job. Exit code `EXIT_VERIFIER_FAIL=20`.
-- `E-ENGINE-ERROR` — generic `CompressError` not covered by the more specific codes above. Exit code `EXIT_ENGINE_ERROR=30`.
-- `E-TIMEOUT-PER-PAGE` — a page exceeded `per_page_timeout_seconds`. Exit code `EXIT_ENGINE_ERROR=30`.
-- `E-TIMEOUT-TOTAL` — the run exceeded `total_timeout_seconds`. Exit code `EXIT_ENGINE_ERROR=30`.
-- `E-OCR-TIMEOUT` — a Tesseract subprocess exceeded the per-page timeout (raised from inside `tesseract_word_boxes`). Exit code `EXIT_ENGINE_ERROR=30`.
-
-Exit codes disambiguate the refusal class for scripts that key on `$?`; the `E-*` codes are for scripts that tee stderr to a log and grep by code. Both interfaces are stable.
-
-## 10. Build matrix
-
-| Target | Python | Artifact | Notes |
-|---|---|---|---|
-| PyPI wheel + sdist | 3.14 | Universal pure-Python wheel (`py3-none-any`) if feasible; per-platform wheels only if a pure-Python wheel can't express the native-dep declarations cleanly | Published via GitHub OIDC trusted publishing — no API tokens |
-| Docker image | 3.14 | Multi-arch (amd64 + arm64) | Debian slim or wolfi base; all native deps (pdfium, Tesseract, jbig2enc, OpenJPEG, qpdf) baked in; non-root `hankpdf` user; read-only rootfs friendly; image size target < 300 MB |
-
-**Not built**: standalone platform binaries (no PyInstaller artifacts), signed installers, code-signed releases. Users who need a binary can PyInstaller-build from source in a few minutes; we don't ship that as a product artifact.
+See [installation](INSTALL.md) and [native dependencies](NATIVE_DEPS.md). Build information in each report identifies the versions used for that run.
 
 ## 11. Versioning and compatibility
 
-- Semantic versioning: `MAJOR.MINOR.PATCH`.
-- **Engine version** advances independently from CLI version when the compression algorithm changes in a way that produces byte-different outputs from the same input. Written to `CompressReport.engine_version` and sidecar manifest.
-- **CLI exit codes and JSON report schema**: considered stable interfaces. Breaking changes require major version bump and a one-release deprecation warning.
-- **Python API**: `compress()` signature stable within major version; internal modules may change freely.
-- **Sidecar manifest schema**: versioned via `schema_version` field. Readers accept current and previous version.
-
-### 11.1 CompressReport schema migration notes
-
-- **v2 → v3** (DCR Wave 5, 2026-04-23):
-  - `CompressReport.build_info` added (`BuildInfo | None`). Non-null when the process can resolve either an installed dist's `PKG-INFO` or the `/etc/hankpdf/build-info.json` shipped inside the Docker image. Carries `version`, `git_sha`, `build_date`, `base_image_digest`, `jbig2enc_commit`, `qpdf_version`, `tesseract_version`, `leptonica_version`, `python_version`, `os_platform`. Readers can tie a report back to the exact binary + native-dep versions that produced it; on-call uses it to diagnose "does this output predate the qpdf #1050 fix?"
-  - `CompressReport.correlation_id` added (str, UUID4 hex). Auto-generated per-report via `default_factory`. CLI stamps every stderr line with a short form (`corr=<first-8-chars>`) so an on-call can grep a batch log slice and join it to a specific report. Library callers can pass their own id via `compress(..., correlation_id=...)`.
-  - `schema_version` bumped from 2 to 3.
-- v3 → v4 (additive): `pages_skipped_verbatim: tuple[int, ...]` field on `CompressReport`. `"already_optimized"` key in `strategy_distribution` may now be non-zero (was pre-allocated as 0 since v2). New warning codes `passthrough-no-image-content` and `pages-skipped-verbatim-N`. Per-page MRC gate documented above (§8.5).
-  - `schema_version` bumped from 3 to 4.
-  - No breaking field removals or renames — additive only.
-- v0.3.0:
-  - `schema_version` bumped from 4 to 5.
-  - Added `signature_state ∈ {none, passthrough-preserved,
-    invalidated-allowed, certified-invalidated-allowed}`.
-  - Added `signature_invalidated: bool`.
-  - Added `worker_memory_cap_bytes: int` and
-    `worker_peak_rss_max_bytes: int`.
-  - All additions are additive; v4 consumers reading by key continue
-    to work.
-
-- **v1 → v2** (DCR Wave 3, 2026-04-23):
-  - `VerifierResult.status` gained the `"skipped"` literal (was only `"pass"`/`"fail"`). Readers that key on `verifier.status` must add a `"skipped"` branch; treat it as "no verification performed, caller should not assume pass."
-  - `CompressReport.warnings` tuple now uses kebab-case codes (e.g., `verifier-skipped`, `bg-codec-jpeg2000-demoted-fast-mode`) for every job-wide warning. Page-local warnings retain the `page-{N}-…` convention.
-  - `CompressReport.strategy_distribution` is now populated (was `{}` in v1). Keys: `text_only`, `photo_only`, `mixed`, `already_optimized`.
-  - No breaking field removals or renames — additive only.
+Schema version 6 includes the per-page strategy counts, in-place image decisions, encoder choices, and candidate outcomes. Consumers should retain unknown fields when forwarding a report and use the schema version when interpreting counts.
 
 ## 12. Testing interface
 
-Test determinism guarantees:
-
-- `triage()` is pure on bytes input.
-- `segment_page()` is deterministic on a **single host with a single Tesseract + OpenCV + pdfium build**. It is NOT deterministic across hosts — Tesseract's LSTM uses float32 ops whose accumulation order varies by BLAS vendor, hardware, and platform. Tests that assert exact text equality run on a pinned CI image only.
-- **Verifier** avoids cross-host non-determinism by caching input-OCR results keyed on SHA-256 of the rasterized input page image, and running both input-pass and output-pass OCR on the same host within the same process.
-- Integration tests run against a corpus of public-domain PDFs (see [ROADMAP.md Phase 0](ROADMAP.md)).
-- Golden-output tests record expected ratio **bands** (not exact sizes) — e.g., "this input must compress to between 4 and 8 MB." Pixel-level equality tests across hosts use SSIM tolerance, not byte equality.
-- Cross-platform verifier drift is measured: same input on macOS + Linux CI; difference must stay under a documented tolerance budget (set empirically during Phase 1 spike).
-
-Full test strategy in [ROADMAP.md Phase 0, Task T0.7](ROADMAP.md).
+The unit tests check API, CLI and report parity. Synthetic fixtures provide repeatable pages with known text, graphics, images and navigation. See [the benchmark method](PERFORMANCE.md) for quality and byte comparisons and [the developer tools](../scripts/README.md) for fixture generation and reader checks.

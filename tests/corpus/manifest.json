@@ -1,4 +1,152 @@
 {
-    "schema_version": 1,
-    "fixtures": []
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "id": "ntrs-1925-airship-bitonal",
+      "filename": "ntrs-19930086910-airship-traffic-1925.pdf",
+      "url": "https://ntrs.nasa.gov/api/citations/19930086910/downloads/19930086910.pdf",
+      "source_page": "https://ntrs.nasa.gov/citations/19930086910",
+      "title": "Effect of speed on economy of airship traffic (NACA Technical Memorandum, 1925)",
+      "sha256": "74ed3be5da833476be1e2ac7360b71174fa1f6578e77d31f62222743c143c17f",
+      "bytes": 2804103,
+      "pages": 63,
+      "class": "scanned",
+      "tags": [
+        "bitonal",
+        "ccitt",
+        "text",
+        "ocr-layer"
+      ],
+      "license": "Public domain: published in the US in 1925 (before 1930). NTRS copyright determination: GOV_PUBLIC_USE_PERMITTED.",
+      "encoding": "63 page images, gray 1-bit CCITT G4 at 300 ppi, one full-page image per page. Invisible OCR text layer. Producer: Acrobat PDFWriter 3.02.",
+      "notes": "Bitonal text scan as a scanner writes it: CCITT G4, no JBIG2, no MRC."
+    },
+    {
+      "id": "ntrs-1972-serrations-jbig2",
+      "filename": "ntrs-19720023342-leading-edge-serrations-1972.pdf",
+      "url": "https://ntrs.nasa.gov/api/citations/19720023342/downloads/19720023342.pdf",
+      "source_page": "https://ntrs.nasa.gov/citations/19720023342",
+      "title": "Aerodynamic effects of leading-edge serrations on a two-dimensional airfoil (NASA Technical Memorandum, 1972)",
+      "sha256": "d53e3ebcec714d3bd550056969362a5347d7224740b0b9f3eece247e6c45b251",
+      "bytes": 2926511,
+      "pages": 38,
+      "class": "scanned",
+      "tags": [
+        "bitonal",
+        "jbig2",
+        "text",
+        "ocr-layer",
+        "already-compressed"
+      ],
+      "license": "Public domain: US Government work (NASA), 17 USC 105. NTRS copyright determination: GOV_PUBLIC_USE_PERMITTED.",
+      "encoding": "38 page images, gray 1-bit JBIG2 at 300 ppi, one full-page image per page. Invisible OCR text layer. Producer: Adobe Acrobat 7.1 Paper Capture.",
+      "notes": "Already JBIG2-compressed. A tool can gain little here. The fixture shows the behavior on an input that an earlier tool already compressed."
+    },
+    {
+      "id": "govinfo-1931-capitol-greyscale",
+      "filename": "govinfo-serialset-09520-architect-of-the-capitol-1931.pdf",
+      "url": "https://www.govinfo.gov/content/pkg/SERIALSET-09520_00_00-004-0007-0000/pdf/SERIALSET-09520_00_00-004-0007-0000.pdf",
+      "source_page": "https://www.govinfo.gov/app/details/SERIALSET-09520_00_00-004-0007-0000",
+      "title": "Report of the Architect of the Capitol, 1931 (US Congressional Serial Set 9520)",
+      "sha256": "9604fe14fa607d5e07b5c2cce51055822150dd90230b7279480368b8c1e9aef1",
+      "bytes": 27272026,
+      "pages": 58,
+      "class": "scanned",
+      "tags": [
+        "greyscale",
+        "jpeg",
+        "text",
+        "tables",
+        "ocr-layer",
+        "certified-signature"
+      ],
+      "license": "Public domain: US Government work (report of a federal officer to Congress, published by GPO), 17 USC 105.",
+      "encoding": "58 page images, gray 8-bit DCT (JPEG) at 400 ppi, about 2160 x 3535 px, one full-page image per page. OCR text layer.",
+      "notes": "Greyscale text scan of an aged printed page. The paper tone is part of the image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. scripts/bench_corpus.py sets allow_certified_invalidation=true for every hankpdf run on a fixture with the tag certified-signature, so the harness measures compression. ocrmypdf still refuses it."
+    },
+    {
+      "id": "ntrs-1991-afti-colour-photos",
+      "filename": "ntrs-19910014815-afti-f111-flow-visualization-1991.pdf",
+      "url": "https://ntrs.nasa.gov/api/citations/19910014815/downloads/19910014815.pdf",
+      "source_page": "https://ntrs.nasa.gov/citations/19910014815",
+      "title": "Flow Visualization Study of a 1/48-Scale AFTI/F111 Model to Investigate Horizontal Tail Flow Disturbances (NASA Technical Memorandum, 1991)",
+      "sha256": "c642b15ee77a7bdb94d264855309bff2cad3fc97f0776ac53637a5831c54a829",
+      "bytes": 10362125,
+      "pages": 36,
+      "class": "scanned",
+      "tags": [
+        "colour",
+        "photos",
+        "jpeg",
+        "ccitt",
+        "ocr-layer"
+      ],
+      "license": "Public domain: US Government work (NASA), 17 USC 105. NTRS copyright determination: GOV_PUBLIC_USE_PERMITTED.",
+      "encoding": "36 page images at 300 ppi, about 2520 x 3290 px, one full-page image per page: 30 x RGB 8-bit DCT (JPEG) for colour photograph and figure pages, 6 x gray 1-bit CCITT G4 for text pages. OCR text layer. Producer: KODAK Capture.",
+      "notes": "Colour scan with colour photographs of a wind-tunnel model. Scanner output, not MRC."
+    },
+    {
+      "id": "govinfo-1950-fr-lowres",
+      "filename": "govinfo-fr-1950-06-01.pdf",
+      "url": "https://www.govinfo.gov/content/pkg/FR-1950-06-01/pdf/FR-1950-06-01.pdf",
+      "source_page": "https://www.govinfo.gov/app/details/FR-1950-06-01",
+      "title": "Federal Register, Volume 15, 1 June 1950",
+      "sha256": "259656c4185961fed5c89e2970644669fbd042a5d95cf39264f0b93d5b62cb95",
+      "bytes": 6540705,
+      "pages": 32,
+      "class": "scanned",
+      "tags": [
+        "low-res",
+        "colour",
+        "jpeg",
+        "text",
+        "text-under-image",
+        "certified-signature"
+      ],
+      "license": "Public domain: US Government work (Federal Register, published by the Office of the Federal Register and GPO), 17 USC 105.",
+      "encoding": "32 page images, RGB 8-bit DCT (JPEG) at 100 ppi, about 855 x 1120 px, one full-page image per page. The OCR text is drawn in text render mode 0 before the image, so the image covers it.",
+      "notes": "Low-resolution colour scan of a bound volume (yellowed paper). Visually every page is a scan. The OCR text is not invisible text (render mode 3): it is visible text under the page image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. scripts/bench_corpus.py sets allow_certified_invalidation=true for every hankpdf run on a fixture with the tag certified-signature, so the harness measures compression. ocrmypdf still refuses it."
+    },
+    {
+      "id": "usgs-2019-grand-canyon-native",
+      "filename": "usgs-gip189-grand-canyon-field-photographs-2019.pdf",
+      "url": "https://pubs.usgs.gov/gip/0189/gip189.pdf",
+      "source_page": "https://pubs.usgs.gov/publication/gip189",
+      "title": "Geologic Field Photograph Map of the Grand Canyon Region, 1967-2010 (USGS General Information Product 189, 2019)",
+      "sha256": "49946045bffcbf24fa06c59110e91c1c4f39b212d838d2db4c646d282c8befaa",
+      "bytes": 10905375,
+      "pages": 16,
+      "class": "native",
+      "tags": [
+        "born-digital",
+        "photos",
+        "cmyk",
+        "jpeg",
+        "vector-text"
+      ],
+      "license": "Public domain: US Government work (USGS), 17 USC 105. The text notes no third-party copyrighted item; the photographs are from the USGS field collection of the authors.",
+      "encoding": "Born-digital (Adobe InDesign). 23 x CMYK 8-bit DCT (JPEG) photographs, median 150 ppi, largest 2805 x 1870 px; 16 x gray 8-bit DCT (JPEG) at 200 ppi; soft masks. Vector text on every page.",
+      "notes": "Not on Internet Archive, govinfo or USPTO: USGS (a federal agency) publishes born-digital documents with large photographs that are all USGS work."
+    },
+    {
+      "id": "govinfo-2006-gao-mixed",
+      "filename": "govinfo-gao-06-788.pdf",
+      "url": "https://www.govinfo.gov/content/pkg/GAOREPORTS-GAO-06-788/pdf/GAOREPORTS-GAO-06-788.pdf",
+      "source_page": "https://www.govinfo.gov/app/details/GAOREPORTS-GAO-06-788",
+      "title": "Rebuilding Iraq: More Comprehensive National Strategy Needed to Help Achieve U.S. Goals (GAO-06-788, 2006)",
+      "sha256": "fb4989f6416dff853cccfe09510a02a06fd5e3b2f85cadb345c064aefdc54e41",
+      "bytes": 1077167,
+      "pages": 59,
+      "class": "mixed",
+      "tags": [
+        "born-digital",
+        "scan-pages",
+        "ccitt",
+        "vector-text"
+      ],
+      "license": "Public domain: US Government work. The report states: \"This is a work of the U.S. government and is not subject to copyright protection in the United States.\" The scanned letters are from federal agencies (17 USC 105).",
+      "encoding": "51 pages of born-digital vector text. 7 pages (45-50, 55) hold a scanned agency letter: gray 1-bit CCITT G4, 2550 x 3300 px, placed at 444 ppi under a native page header. One small CCITT logo at 300 ppi on page 33.",
+      "notes": "Mixed document: native report pages and scanned letter pages in the same file."
+    }
+  ]
 }

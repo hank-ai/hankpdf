@@ -1,7 +1,7 @@
 # Troubleshooting
 
 On-call playbook for diagnosing a HankPDF run in production. Everything
-here works without HankPDF ever logging a plaintext filename — the
+here works without HankPDF ever logging a plaintext filename: the
 correlation-id flow in §2 is the bridge between redacted stderr and the
 user's own "which file was that" table.
 
@@ -88,6 +88,7 @@ the first 8 hex chars.
 | 16 | `E-INPUT-DECOMPRESSION-BOMB` | A page raster would exceed `PIL.Image.MAX_IMAGE_PIXELS` | Reduce `--image-dpi` (image-export) or inspect the input |
 | 20 | `E-VERIFIER-FAIL` | Content-preservation gate tripped | Re-run without `--verify`, or with `--accept-drift` for a warning-only outcome |
 | 30 | `E-ENGINE-ERROR` / `E-TIMEOUT-*` | Engine crashed / timed out | Check stderr for the stack trace; bump `--per-page-timeout-seconds` if genuinely slow input |
+| 30 | `E-OUTPUT-WRITE` | An output file could not be written completely (disk full, quota, file-size limit, permissions) | Read the cause on the stderr line. Free space or fix the directory, then run again. No truncated file is left under the output name |
 
 ## 4. Verifier-skipped warnings are intentional
 
@@ -99,7 +100,7 @@ content-preservation proof for a specific run, re-run with `--verify`.
 ## 5. Docker: "`/data` is not writable"
 
 The image runs as uid 1000. On Linux, bind-mounted host directories
-preserve host ownership — if your uid isn't 1000, the container can't
+preserve host ownership: if your uid isn't 1000, the container can't
 write to `/data`. Pass `-u $(id -u):$(id -g)`:
 
 ```bash
