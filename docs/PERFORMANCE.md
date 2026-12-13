@@ -26,3 +26,21 @@ The benchmark compresses each entire document. Here it scores up to three evenly
 | Elapsed time and peak memory | Report the worker count, installed encoders and hardware alongside the measurement. |
 
 The JSON records per-file and per-page details. Use `--compare bench/standard.json` with a second run to compare the same fixture set. To include external tools, add `--competitors hankpdf-main,qpdf,ocrmypdf,ghostscript-ebook,ghostscript-screen`. The comparison reports unavailable tools and separates passthroughs from rewrites. See [the benchmark harness](../scripts/README.md) for its quality-matching rule.
+
+## Memory on documents with shared resources
+
+Six fonts were shared across the pages of three generated PDFs, each 2.4 to 2.5 MiB. Two workers compressed each complete document. Preparing page slices only as workers needed them reduced the peak physical footprint of the parent process.
+
+| Pages | Prepare all slices first | Prepare slices as needed |
+| ---: | ---: | ---: |
+| 100 | 318 MiB | 89 MiB |
+| 200 | 556 MiB | 83 MiB |
+| 400 | 1,042 MiB | 86 MiB |
+
+Worker memory was measured separately. On a 100-page synthetic document with detailed raster content, one worker reached a peak resident size of 897 MiB by page 20 and stayed below 898 MiB through page 100. Memory planning accounts for the dimensions of the rendered page. The parent figures above exclude the workers.
+
+The December measurements used an Apple M5 running macOS 27.2.1. Darwin rejected the workers' address-space limit on this host, so the parent monitored resident memory. The corpus runs also used a separate 10 GiB process-tree guard. The external tools were qpdf 12.4.2, OCRmyPDF 17.14.1, Ghostscript 10.08.0 and Tesseract 5.5.4.
+
+## Corpus coverage
+
+The local benchmark has 35 entries and 33 byte-distinct documents. The native-export group contains 31 entries, including one repeated input. The deck also appears in that group. Ratios use the original group membership for comparison with past runs. Each of the four scan and deck results describes one complete document. Read those results as examples of the measured workloads.
