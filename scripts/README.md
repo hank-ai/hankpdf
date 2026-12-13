@@ -97,6 +97,10 @@ uv run python scripts/bench_corpus.py --manifest tests/corpus/manifest.json \
 - The harness measures each output on the same pages as hankpdf. It
   records four numbers: `ssim` (luma), `ssim_colour` (the lowest of R, G
   and B), and `tile_min` and `tile_min_colour` (the lowest 50 px tile).
+- Byte-identical outputs share one measurement for the same source and
+  scored pages. The largest page render determines how many scoring workers
+  can run together. A render larger than eight megapixels runs alone at its
+  original scoring resolution. The workers exit when that file is scored.
 - The harness also compresses each file in the two other hankpdf modes
   (`fast`, `standard`, `safe`). A file with the tag `certified-signature`
   uses `allow_certified_invalidation=true` in each HankPDF run and
