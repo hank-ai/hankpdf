@@ -2175,13 +2175,12 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
     # stream and recompresses its image streams where they sit. It takes:
     #   - a page that the per-page gate did not call MRC-worthy (too few
     #     image bytes): it can still hold a large photo;
-    #   - in "standard" and "safe", a page that paints visible text, a
-    #     path or a shading, or whose content scan is incomplete: such a
-    #     page is never rasterized.
+    #   - a page that paints visible text, a path or a shading. In fast
+    #     mode a requested size reduction can also admit a rebuilt page.
+    #     Standard and safe keep pages whose content scan is incomplete;
     #   - in every mode, an image-only page whose images are all 1-bit: a
     #     bitonal scan has nothing to gain from MRC, and re-binarizing it
     #     changes glyph edges (lossless JBIG2 in place, else verbatim).
-    # In "fast" the second kind runs both paths and keeps the smaller one.
     # Any other image-only page keeps the MRC path. A user flag that orders
     # a rebuilt output (per_page_gate.rasterize_requested: strip the text
     # layer, re-OCR, monochrome, legal codec) wins over all of this: every
@@ -2237,10 +2236,13 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
             winput, warnings=warnings, boot_warnings=_boot_warnings, t0=_worker_t0
         )
     if inplace_enabled and (_page_plan.has_visible_marks or _page_plan.incomplete_causes):
-        # Fast mode plans both results for such a page, and keeps the smaller
-        # one by what only this page holds (shared_bytes). When that is not
-        # known, fast mode does what standard does: the page stays in place.
-        if options.mode != "fast" or winput.shared_bytes is None:
+        # Without a minimum savings request, preserve visible marks directly.
+        # Fast mode can weigh two candidates only when it knows the shared cost.
+        if (
+            options.mode != "fast"
+            or winput.shared_bytes is None
+            or (_page_plan.has_visible_marks and options.min_ratio <= 1.0)
+        ):
             if _page_plan.incomplete_causes:
                 warnings.append(f"page-{i + 1}-geometry-scan-incomplete-no-downsampling")
             return _inplace_page_result(
@@ -2799,8 +2801,8 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
     keep_bytes = in_bytes if winput.shared_bytes is None else max(0, in_bytes - winput.shared_bytes)
 
     # --- Candidate choice: the in-place result against the MRC result ---
-    # Planned for an image-only page that is not bitonal, and in fast mode
-    # for a page with visible marks. The smaller page wins; on a tie the
+    # Planned for a nonbitonal image-only page, or an eligible native or
+    # incompletely scanned page in fast mode. On a tie the
     # in-place page wins (no resampling, a per-image SSIM floor). When the
     # MRC route is one continuous-tone image of the whole page (the photo
     # route, or the small-print rule), the in-place page also wins when it
@@ -2885,7 +2887,18 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
         _allowance = ONE_IMAGE_PAGE_ALLOWANCE if (_one_image and _saved > 0) else 1.0
         # The kept side counts the whole saving against what only this page
         # holds: the conservative side, it favours not rasterizing.
-        if keep_bytes - _saved <= _allowance * out_bytes and (_saved > 0 or keep_bytes < out_bytes):
+        _kept_cost = keep_bytes - _saved
+        # Preserve editable marks if keeping the page already achieves the
+        # requested ratio on its exclusive bytes. The whole-file floor still
+        # measures the serialized result, including shared streams.
+        _native_meets_ratio = (
+            _page_plan.has_visible_marks
+            and options.min_ratio > 1.0
+            and _kept_cost <= keep_bytes / options.min_ratio
+        )
+        if (_native_meets_ratio or _kept_cost <= _allowance * out_bytes) and (
+            _saved > 0 or keep_bytes < out_bytes
+        ):
             _inplace_result = _inplace_page_result(
                 winput,
                 # A copy: when this result is not used, its warnings go with it.
@@ -4384,8 +4397,8 @@ def compress(
     if options.skip_verify:
         warnings_list.append("verifier-skipped")
     if _shared_by_index is None and options.mode == "fast":
-        # Fast mode cannot weigh a page with visible marks against its
-        # rebuilt result: such pages stay in place, as in standard mode.
+        # Without a known shared cost, fast mode keeps marked or incompletely
+        # scanned pages in place.
         warnings_list.append("shared-objects-unknown-fast-pages-kept-in-place")
     if _find_binary("jbig2") is None:
         warnings_list.append("jbig2enc-unavailable-using-flate-fallback")

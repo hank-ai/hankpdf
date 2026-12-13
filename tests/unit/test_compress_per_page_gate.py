@@ -100,6 +100,35 @@ def test_native_pdf_hits_whole_doc_passthrough() -> None:
     assert "passthrough-ratio-floor" in report.warnings
 
 
+@pytest.mark.parametrize("min_ratio", [1.0, 1.5])
+def test_fast_compresses_a_photo_without_rebuilding_the_native_text_page(min_ratio: float) -> None:
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = vector_text_over_image_page()
+    output, report = compress(
+        source, CompressOptions(mode="fast", min_ratio=min_ratio, max_workers=1)
+    )
+
+    assert report.images_replaced_in_place == 1
+    assert report.strategy_distribution["in_place"] == 1
+    assert len(output) < len(source)
+    with pikepdf.open(io.BytesIO(source)) as original, pikepdf.open(io.BytesIO(output)) as saved:
+        assert saved.pages[0].Contents.read_bytes() == original.pages[0].Contents.read_bytes()
+        source_image = original.pages[0].images["/Im0"].read_raw_bytes()
+        assert saved.pages[0].images["/Im0"].read_raw_bytes() != source_image
+
+
+def test_fast_can_rebuild_a_native_page_to_meet_requested_savings() -> None:
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = vector_text_over_image_page()
+    output, report = compress(source, CompressOptions(mode="fast", min_ratio=4.0, max_workers=1))
+
+    assert report.status == "ok"
+    assert len(output) * 4 <= len(source)
+    assert report.candidate_wins["mrc"] == 1
+
+
 @_requires_tesseract
 def test_re_ocr_disables_the_gate(raster_calls) -> None:
     """--re-ocr forces every page through MRC even on a native PDF."""
