@@ -11,6 +11,7 @@ import numpy as np
 import numpy.typing as npt
 import pikepdf
 import pypdfium2 as pdfium
+import pytest
 from PIL import Image, ImageCms, ImageDraw, ImageFont, JpegImagePlugin
 
 from hankpdf import CompressOptions, compress
@@ -157,7 +158,18 @@ def _wide_gamut_profile() -> bytes:
     return bytes(data)
 
 
-def test_profiled_chart_uses_the_smallest_palette_that_passes_the_reader() -> None:
+@pytest.mark.parametrize(
+    ("wide_gamut", "palette_entries", "byte_limit"),
+    [
+        pytest.param(True, 128, 8000, id="retry-rejected-palette"),
+        pytest.param(False, 64, 5200, id="compact-alternative-quantiser"),
+    ],
+)
+def test_profiled_chart_uses_the_smallest_palette_that_passes_the_reader(
+    wide_gamut: bool,
+    palette_entries: int,
+    byte_limit: int,
+) -> None:
     width, height, scale = 288, 212, 3
     y, x = np.indices((height * scale, width * scale), dtype=np.float32)
     colors = np.stack(
@@ -184,7 +196,7 @@ def test_profiled_chart_uses_the_smallest_palette_that_passes_the_reader() -> No
             fill=(15 + 8 * i, 57, 80),
         )
     samples = np.asarray(chart.resize((width, height), Image.Resampling.LANCZOS))
-    source = _illustration(samples, profile=_wide_gamut_profile())
+    source = _illustration(samples, profile=_wide_gamut_profile() if wide_gamut else None)
     result, report = compress(
         source, CompressOptions(max_workers=1, min_ratio=0, jpeg_encoder="pillow")
     )
@@ -192,7 +204,7 @@ def test_profiled_chart_uses_the_smallest_palette_that_passes_the_reader() -> No
     with pikepdf.open(io.BytesIO(result)) as pdf:
         image = pdf.pages[0].Resources.XObject.Art
         assert image.ColorSpace[0] == pikepdf.Name.Indexed
-        assert int(image.ColorSpace[2]) + 1 == 128
-    assert len(result) < 8000
+        assert int(image.ColorSpace[2]) + 1 == palette_entries
+    assert len(result) < byte_limit
     floors = GuardFloors(mean=0.985, luma_tile=0.90, colour_tile=0.60)
     assert guard_scores(_render(source), _render(result), floors).holds(floors)

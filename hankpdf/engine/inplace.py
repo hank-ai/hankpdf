@@ -403,6 +403,7 @@ class InplaceSettings:
     # safe mode has 4:4:4 only.
     chroma_candidates: tuple[int, ...] = (0,)
     search_chroma_tables: bool = False
+    try_chart_quantisers: bool = False
 
     @property
     def floors(self) -> GuardFloors:
@@ -474,6 +475,7 @@ def settings_from_options(options: CompressOptions, *, chroma_subsampling: int) 
         colour_tile_floor=float(profile.colour_tile_floor),
         chroma_candidates=candidates,
         search_chroma_tables=options.mode == "standard",
+        try_chart_quantisers=options.mode != "fast",
     )
 
 
@@ -828,10 +830,10 @@ def is_continuous_tone(arr: np.ndarray) -> bool:
     two: it has few colours, or large areas of one exact colour. Sensor and
     scan noise make equal neighbours rare in a photo.
 
-    The test decides one thing only: whether a flat-colour image far above
-    the target resolution must pass the "edges allow" check before it is
-    downsampled. It does not decide JPEG: every 8-bit grey or RGB image is a
-    JPEG candidate, and the guard (guard_scores) and JPEG_MIN_GAIN decide.
+    A flat-colour image far above the target resolution must pass the
+    "edges allow" check before it is downsampled. It can also benefit
+    from additional palette quantisers. Every 8-bit grey or RGB image is a
+    JPEG candidate, subject to guard_scores and JPEG_MIN_GAIN.
     (A grey image has at most 256 values, so it never passes (1).)
 
     ``arr`` has the shape (height, width) or (height, width, components).
@@ -1393,7 +1395,7 @@ def _quantise(
     return reference.quantize(palette=quantised, dither=Image.Dither.FLOYDSTEINBERG)
 
 
-# The quantiser: Pillow's median cut, without dither. Measured 2026-11-12
+# The default quantiser is Pillow's median cut, without dither. Measured 2026-11-12
 # on generated images (standard floors; the public corpus has no lossless
 # 8-bit image): on an anti-aliased screenshot (lossless 190,242 bytes, JPEG
 # 62,484) median cut holds the guard down to 16 colours (13,020 bytes),
@@ -1406,13 +1408,24 @@ def _quantise(
 QUANTISE_METHOD: Final = Image.Quantize.MEDIANCUT
 
 
+@dataclass(frozen=True)
+class _PaletteChoice:
+    length: int
+    colours: int
+    method: Image.Quantize
+
+
 def _guarded_palette(
-    reference: Image.Image, floors: GuardFloors, size: tuple[int, int], colours: int
+    reference: Image.Image,
+    floors: GuardFloors,
+    size: tuple[int, int],
+    colours: int,
+    method: Image.Quantize,
 ) -> StreamEdit | None:
     from hankpdf import check_abort  # noqa: PLC0415 - the worker owns the cancellation event
 
     check_abort()
-    with _quantise(reference, colours, QUANTISE_METHOD, dither=False) as quantised:
+    with _quantise(reference, colours, method, dither=False) as quantised:
         indices, lookup, used = _palette_parts(quantised)
         decoded = quantised.convert("RGB")
     with decoded:
@@ -1426,36 +1439,54 @@ def _search_quantised(
     floors: GuardFloors,
     size: tuple[int, int],
     size_limit: int,
-    alternatives: list[tuple[int, int]],
+    alternatives: list[_PaletteChoice],
+    *,
+    try_chart_quantisers: bool,
 ) -> StreamEdit | None:
-    """Find the smallest raw-guarded palette. Record larger choices by count and size."""
+    """Find the cheapest guarded palette, keeping just a recipe for each alternative."""
     best: StreamEdit | None = None
-    for colours in QUANTISE_COLOURS:
-        edit = _guarded_palette(reference, floors, size, colours)
-        if edit is None or (best is not None and edit.stored_length >= best.stored_length):
-            break
-        best = edit
-        if edit.stored_length <= size_limit:
-            alternatives.append((colours, edit.stored_length))
-    if not alternatives:
-        return None
-    alternatives.pop()  # the cheapest form is already encoded
+    # Charts can use fewer bytes with a different partition of the same colours.
+    # Continuous-tone inputs and fast mode keep their one quantiser.
+    methods = (
+        (QUANTISE_METHOD,)
+        if not try_chart_quantisers
+        else (
+            QUANTISE_METHOD,
+            Image.Quantize.FASTOCTREE,
+            Image.Quantize.MAXCOVERAGE,
+        )
+    )
+    for method in methods:
+        previous_length: int | None = None
+        for colours in QUANTISE_COLOURS:
+            edit = _guarded_palette(reference, floors, size, colours, method)
+            if edit is None or (
+                previous_length is not None and edit.stored_length >= previous_length
+            ):
+                break
+            previous_length = edit.stored_length
+            if edit.stored_length <= size_limit:
+                alternatives.append(_PaletteChoice(edit.stored_length, colours, method))
+                if best is None or edit.stored_length < best.stored_length:
+                    best = edit
+    if best is not None:
+        alternatives.sort(key=lambda recipe: recipe.length)
+        alternatives.pop(0)  # the cheapest form is already encoded
     return best
 
 
 def _retry_rendered_palette(
     reference: Image.Image,
     floors: GuardFloors,
-    alternatives: list[tuple[int, int]],
+    alternatives: list[_PaletteChoice],
     prove: Callable[[StreamEdit], None],
     max_bytes: int,
 ) -> StreamEdit | None:
-    # The initial search recorded strictly decreasing sizes. Recreate only
-    # the eligible palettes, cheapest first, one at a time after a reader rejection.
-    for colours, length in reversed(alternatives):
-        if length > max_bytes:
+    # Recreate only the eligible palettes, cheapest first, after a reader rejection.
+    for recipe in alternatives:
+        if recipe.length > max_bytes:
             break
-        edit = _guarded_palette(reference, floors, reference.size, colours)
+        edit = _guarded_palette(reference, floors, reference.size, recipe.colours, recipe.method)
         if edit is None or edit.stored_length > max_bytes:
             continue
         try:
@@ -2319,7 +2350,8 @@ def _lossless_branch_forms(
     flate: StreamEdit,
     settings: InplaceSettings,
     *,
-    palette_alternatives: list[tuple[int, int]],
+    palette_alternatives: list[_PaletteChoice],
+    continuous: bool,
     indexed_ok: bool = True,
 ) -> list[tuple[StreamEdit, str]]:
     """Return the stored forms of a grey or RGB image that hold their rule, best first.
@@ -2346,13 +2378,18 @@ def _lossless_branch_forms(
     lossy: list[tuple[StreamEdit, str]] = []
     if indexed_ok and exact is None and reference.mode == "RGB":
         quantised = _search_quantised(
-            reference, settings.floors, size, lossy_limit, palette_alternatives
+            reference,
+            settings.floors,
+            size,
+            lossy_limit,
+            palette_alternatives,
+            try_chart_quantisers=settings.try_chart_quantisers and not continuous,
         )
         if quantised is not None:
             lossy.append((quantised, REPLACE_LOSSLESS_TO_QUANTISED))
     # Every 8-bit grey or RGB image is a JPEG candidate: the guard and
     # JPEG_MIN_GAIN against the best lossless form decide. (The
-    # continuous-tone test only decides the flat-colour downsample.)
+    # continuous-tone test does not exclude any JPEG candidate.)
     try:
         found = _search_best_jpeg(
             reference,
@@ -2501,7 +2538,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
     mode = _PIL_MODES[components]
 
     high = JPEG_MAX_QUALITY
-    palette_alternatives: list[tuple[int, int]] = []
+    palette_alternatives: list[_PaletteChoice] = []
     forms: list[tuple[StreamEdit, str]]
     if is_dct:
         parms = _single_parms(obj)
@@ -2573,6 +2610,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
                 flate,
                 settings,
                 palette_alternatives=palette_alternatives,
+                continuous=continuous,
                 indexed_ok=not soft.matte,
             )
 
