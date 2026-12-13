@@ -62,7 +62,7 @@
       ],
       "license": "Public domain: US Government work (report of a federal officer to Congress, published by GPO), 17 USC 105.",
       "encoding": "58 page images, gray 8-bit DCT (JPEG) at 400 ppi, about 2160 x 3535 px, one full-page image per page. OCR text layer.",
-      "notes": "Greyscale text scan of an aged printed page. The paper tone is part of the image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. scripts/bench_corpus.py sets allow_certified_invalidation=true for every hankpdf run on a fixture with the tag certified-signature, so the harness measures compression. ocrmypdf still refuses it."
+      "notes": "Greyscale text scan of an aged printed page. The paper tone is part of the image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. For the compression benchmark, HankPDF uses allow_certified_invalidation=true and OCRmyPDF uses --invalidate-digital-signatures on temporary copies. The signed source stays intact."
     },
     {
       "id": "ntrs-1991-afti-colour-photos",
@@ -105,7 +105,7 @@
       ],
       "license": "Public domain: US Government work (Federal Register, published by the Office of the Federal Register and GPO), 17 USC 105.",
       "encoding": "32 page images, RGB 8-bit DCT (JPEG) at 100 ppi, about 855 x 1120 px, one full-page image per page. The OCR text is drawn in text render mode 0 before the image, so the image covers it.",
-      "notes": "Low-resolution colour scan of a bound volume (yellowed paper). Visually every page is a scan. The OCR text is not invisible text (render mode 3): it is visible text under the page image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. scripts/bench_corpus.py sets allow_certified_invalidation=true for every hankpdf run on a fixture with the tag certified-signature, so the harness measures compression. ocrmypdf still refuses it."
+      "notes": "Low-resolution colour scan of a bound volume (yellowed paper). Visually every page is a scan. The OCR text is not invisible text (render mode 3): it is visible text under the page image. The file carries a GPO certification signature (DocMDP, SigFlags 3). hankpdf, hankpdf-main and ocrmypdf refuse it by default. For the compression benchmark, HankPDF uses allow_certified_invalidation=true and OCRmyPDF uses --invalidate-digital-signatures on temporary copies. The signed source stays intact."
     },
     {
       "id": "usgs-2019-grand-canyon-native",
