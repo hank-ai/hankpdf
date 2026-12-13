@@ -44,3 +44,26 @@ The December measurements used an Apple M5 running macOS 27.2.1. Darwin rejected
 ## Corpus coverage
 
 The local benchmark has 35 entries and 33 byte-distinct documents. The native-export group contains 31 entries, including one repeated input. The deck also appears in that group. Ratios use the original group membership for comparison with past runs. Each of the four scan and deck results describes one complete document. Read those results as examples of the measured workloads.
+
+### Whole-document scans and deck
+
+The December 13 run used engine `27abff6`, standard mode, the default 1.5 minimum ratio and three workers. Both runs compressed each whole document. The December run scored 12 evenly spaced pages per document against the original. MB means one million bytes.
+
+| Document | Pages | Input MB | December output MB | November ratio | December ratio | Target | Luma SSIM | Colour SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phone photographs | 244 | 775.479 | 36.802 | 21.71× | 21.07× | 15× | 0.9548 | 0.9424 |
+| Office scan | 105 | 46.705 | 5.181 | 9.02× | 9.02× | 8× | 0.9682 | 0.9660 |
+| Book scan | 118 | 25.357 | 3.652 | 6.94× | 6.94× | 5× | 0.9509 | 0.9479 |
+| Slide deck | 30 | 23.517 | 4.236 | 8.18× | 5.55× | 7.67× | 0.9913 | 0.9810 |
+
+The three scan documents met their size targets. The deck met its 0.98 luma SSIM floor and missed its size target. All four met their digit-agreement limits relative to the archived reference on the same pages. Across the 497 pages, the harness recorded zero annotations lost and zero vector pages rasterized. All four files compressed successfully and none grew. Compression took 461, 40, 99 and 100 seconds respectively on the test host. The monitored process tree peaked at 3.59 GiB during the benchmark.
+
+### Why the older deck ratio needs a quality comparison
+
+An older engine compressed the same 23,516,580-byte deck to 2,873,995 bytes (8.18×). Repeating that run reproduced the recorded output size. We matched all 59 displayed images by page, placement and geometry, then checked the old output with the current PDFium image-quality rules. Twenty-four passed. The other 35 accounted for 2.41 MB of the 2.68 MB of stored image data. Across those 35 images, 28 missed the mean similarity floor and 16 missed the local luminance floor. Some missed both. A full-document size and a page-average score alone can conceal those differences.
+
+### Which external optimizations preserved image detail
+
+On three native exports where OCRmyPDF produced a smaller document at matched page quality, we compared individual images at the same placement and dimensions. All 670 placements matched, covering 312 distinct images. Among the smaller external JPEG-to-JPEG substitutions, 11 of 89 passed both HankPDF image checks. Among smaller lossless RGB images converted to indexed colour, 87 of 95 passed. These three files were selected to investigate compression losses. Their proportions apply to that subset.
+
+Trying additional palette methods on flat-colour illustrations reduced the selected streams for 180 eligible images from 1,907,476 to 1,692,518 bytes. Fifty-six got smaller and none grew. The isolated standard-mode traversal took 85 seconds versus 46 seconds with the original search. Fast mode retains the original search. These timings cover the image comparisons only.
