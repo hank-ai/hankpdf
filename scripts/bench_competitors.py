@@ -143,8 +143,8 @@ Certified files
 A manifest tag ``certified-signature`` marks a file with a certifying
 signature. On such a file, every hankpdf run (all three modes, and
 ``hankpdf-main``) uses ``allow_certified_invalidation=true``. The line
-says ``certified: invalidation allowed``. Without this option, hankpdf
-refuses the file and the comparison has no value.
+says ``certified: invalidation allowed``. OCRmyPDF receives its equivalent
+flag on the same temporary copy. The signed input remains intact.
 
 Cache
 -----
@@ -1385,15 +1385,22 @@ class HeadToHead:
         return data, bench.even_indices(n_pages, self.ssim_pages or 0)
 
     def _file_tools(self, *, certified: bool) -> list[Tool]:
-        """Return the tools for one file. A certified file allows invalidation in hankpdf-main."""
+        """Apply the manifest's certified-copy policy to the tools that require opt-in."""
         if not certified:
             return list(self.tools)
-        return [
-            dataclasses.replace(t, overrides={**t.overrides, "allow_certified_invalidation": True})
-            if isinstance(t, HankpdfMainTool)
-            else t
-            for t in self.tools
-        ]
+        configured: list[Tool] = []
+        for tool in self.tools:
+            variant = tool
+            if isinstance(tool, HankpdfMainTool):
+                variant = dataclasses.replace(
+                    tool, overrides={**tool.overrides, "allow_certified_invalidation": True}
+                )
+            elif isinstance(tool, BinaryTool) and tool.name == "ocrmypdf":
+                variant = dataclasses.replace(
+                    tool, template=("--invalidate-digital-signatures", *tool.template)
+                )
+            configured.append(variant)
+        return configured
 
     def run_set(
         self,

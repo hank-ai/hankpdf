@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from scripts.bench_competitors import Match, Row, relate
+from scripts.bench_competitors import BINARY_TOOLS, HeadToHead, Match, Row, relate
 from scripts.bench_corpus import census_summary, compare_metrics, scan_pdf
 from scripts.fetch_corpus import fetch_one
 from scripts.generate_corpus.make_compression_classes import blank_page
@@ -83,3 +83,12 @@ def test_archived_digit_totals_require_the_same_scored_pages() -> None:
         }
 
     assert compare_metrics(report(0), report(1))["digit_agreement_delta"] is None
+
+
+def test_ocr_optimizer_only_allows_signature_changes_for_tagged_copies() -> None:
+    compare = HeadToHead(["ocrmypdf"], {}, 0, None)
+    certified = compare._file_tools(certified=True)[0]
+    plain = compare._file_tools(certified=False)[0]
+    assert "--invalidate-digital-signatures" in certified.cache_args
+    assert plain.cache_args == BINARY_TOOLS["ocrmypdf"].cache_args
+    assert "--invalidate-digital-signatures" not in plain.cache_args

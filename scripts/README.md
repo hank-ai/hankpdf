@@ -99,7 +99,8 @@ uv run python scripts/bench_corpus.py --manifest tests/corpus/manifest.json \
   and B), and `tile_min` and `tile_min_colour` (the lowest 50 px tile).
 - The harness also compresses each file in the two other hankpdf modes
   (`fast`, `standard`, `safe`). A file with the tag `certified-signature`
-  uses `allow_certified_invalidation=true` in every hankpdf run.
+  uses `allow_certified_invalidation=true` in each HankPDF run and
+  `--invalidate-digital-signatures` in OCRmyPDF. Both process a temporary copy.
 - The matched-quality rule compares each competitor output with the
   smallest hankpdf output that reaches its `ssim` and its `ssim_colour`
   (within 0.002). Sizes within 1% are equal. Each file gets `AHEAD`,
