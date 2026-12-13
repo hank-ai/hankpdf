@@ -1568,11 +1568,9 @@ def run(argv: Sequence[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR09
     set_entries: list[dict[str, Any]] = []
     errors = 0
     with ExitStack() as resources:
-        if h2h is not None:
-            if any(bset.local_inputs for bset in sets):
-                scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="hpdf-local-"))
-                h2h.cache_dir = Path(scratch)
-            resources.callback(h2h.close)
+        if h2h is not None and any(bset.local_inputs for bset in sets):
+            scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="hpdf-local-"))
+            h2h.cache_dir = Path(scratch)
         ocr_workers = max(1, min(options.max_workers or OCR_MAX_WORKERS, OCR_MAX_WORKERS))
         pool = (
             resources.enter_context(ThreadPoolExecutor(max_workers=ocr_workers))

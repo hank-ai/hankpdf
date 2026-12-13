@@ -203,6 +203,10 @@ VERSION_TIMEOUT_SECONDS = 60.0
 ENV_BUILD_TIMEOUT_SECONDS = 1800.0
 MAIN_REF = "main"
 QUALITY_WORKERS = 3
+# Native-resolution scans allocate two RGB renders and several float64
+# arrays per scorer. Share one 8-megapixel render budget across workers;
+# a larger page keeps its full resolution and gets the pool to itself.
+_CONCURRENT_SCORE_PIXELS = 8_000_000
 _STDERR_TAIL_CHARS = 400
 
 IN_TOKEN = "{in}"
@@ -1245,14 +1249,25 @@ def h2h_set_metrics(records: Sequence[dict[str, Any]]) -> dict[str, int]:
 # --------------------------------------------------------------------------
 
 
-def _quality_pool(n_jobs: int) -> ProcessPoolExecutor | None:
-    if n_jobs <= 0:
-        return None
+def _quality_workers(pages: Sequence[dict[str, Any]], max_workers: int) -> int:
+    """Choose parallelism from the actual render dimensions of the scored pages."""
+    sizes = [page["quality"].get("render_px") for page in pages if "quality" in page]
+    if not all(sizes):
+        return 1
+    largest = max((width * height for width, height in sizes), default=0)
+    if largest <= 0:
+        return 1
+    return max(
+        1, min(QUALITY_WORKERS, max_workers or QUALITY_WORKERS, _CONCURRENT_SCORE_PIXELS // largest)
+    )
+
+
+def _quality_pool(n_jobs: int) -> ProcessPoolExecutor:
     # A spawned worker imports this module by name. It inherits sys.path.
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
     return ProcessPoolExecutor(
-        max_workers=min(n_jobs, QUALITY_WORKERS),
+        max_workers=n_jobs,
         mp_context=multiprocessing.get_context("spawn"),
     )
 
@@ -1330,17 +1345,10 @@ class HeadToHead:
     # The compress function for the other hankpdf modes. None means
     # bench_corpus.compress, the function that compresses the default mode.
     compress_fn: Callable[..., Any] | None = None
-    _pool: ProcessPoolExecutor | None = None
 
     def __post_init__(self) -> None:
         if not self.tools:
             self.tools = [make_tool(n, self.overrides) for n in self.names]
-
-    def close(self) -> None:
-        """Stop the quality worker processes."""
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
-            self._pool = None
 
     def start(self) -> None:
         """Probe every tool once and print one COMPETITOR line per tool."""
@@ -1564,7 +1572,9 @@ class HeadToHead:
             mode_runs = self._run_modes(bench, in_pdf, options, Path(tmp))
             out_paths = [r.out_path if r.status == "ok" else None for r in runs]
             out_paths += [r.out_path for r in mode_runs]
-            qualities = self._measure(in_pdf, out_paths, positions)
+            qualities = self._measure(
+                in_pdf, out_paths, positions, _quality_workers(result.pages, options.max_workers)
+            )
         comp_q = qualities[: len(runs)]
         mode_q = qualities[len(runs) :]
 
@@ -1641,37 +1651,52 @@ class HeadToHead:
         }
 
     def _measure(
-        self, in_pdf: bytes, out_paths: Sequence[Path | None], positions: Sequence[int]
+        self,
+        in_pdf: bytes,
+        out_paths: Sequence[Path | None],
+        positions: Sequence[int],
+        workers: int,
     ) -> list[OutputQuality | None]:
-        """Measure each output path against ``in_pdf`` in the worker processes."""
-        jobs = [i for i, p in enumerate(out_paths) if p is not None]
+        """Score each distinct output once; free all scorers before the next file."""
         out: list[OutputQuality | None] = [None] * len(out_paths)
+        jobs: dict[bytes, list[int]] = {}
+        for i, path in enumerate(out_paths):
+            if path is None:
+                continue
+            try:
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").digest()
+            except OSError as e:
+                out[i] = OutputQuality(
+                    ssim=None, error=f"quality worker failed: {type(e).__name__}"
+                )
+                continue
+            jobs.setdefault(digest, []).append(i)
         if not jobs:
-            return out
-        if self._pool is None:
-            self._pool = _quality_pool(QUALITY_WORKERS)
-        pool = self._pool
-        if pool is None:
             return out
         with tempfile.TemporaryDirectory(prefix="hpdf-h2h-") as tmp:
             in_path = Path(tmp) / "input.pdf"
             in_path.write_bytes(in_pdf)
-            futures = {
-                i: pool.submit(measure_output, str(in_path), str(out_paths[i]), list(positions))
-                for i in jobs
-            }
-            for i, fut in futures.items():
-                try:
-                    out[i] = fut.result()
-                except Exception as e:
-                    out[i] = OutputQuality(
-                        ssim=None, error=f"quality worker failed: {type(e).__name__}"
-                    )
+            with _quality_pool(min(workers, len(jobs))) as pool:
+                futures = {
+                    pool.submit(
+                        measure_output, str(in_path), str(out_paths[group[0]]), list(positions)
+                    ): group
+                    for group in jobs.values()
+                }
+                for fut, group in futures.items():
+                    try:
+                        quality = fut.result()
+                    except Exception as e:
+                        quality = OutputQuality(
+                            ssim=None, error=f"quality worker failed: {type(e).__name__}"
+                        )
+                    for i in group:
+                        out[i] = quality
         return out
 
     def finish(self) -> dict[str, Any]:
         """Print the summary lines. Return the summary block for the output JSON."""
-        self.close()
         for line in summary_lines(self.verdicts):
             print(line, flush=True)
         by_class = {

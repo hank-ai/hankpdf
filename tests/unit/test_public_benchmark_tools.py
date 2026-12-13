@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pikepdf
+import pytest
+
+from scripts import bench_competitors
 from scripts.bench_competitors import BINARY_TOOLS, HeadToHead, Match, Row, relate
 from scripts.bench_corpus import census_summary, compare_metrics, scan_pdf
 from scripts.fetch_corpus import fetch_one
@@ -92,3 +97,53 @@ def test_ocr_optimizer_only_allows_signature_changes_for_tagged_copies() -> None
     assert "--invalidate-digital-signatures" in certified.cache_args
     assert plain.cache_args == BINARY_TOOLS["ocrmypdf"].cache_args
     assert "--invalidate-digital-signatures" not in plain.cache_args
+
+
+def test_quality_parallelism_respects_render_size_and_requested_workers() -> None:
+    small = {"quality": {"render_px": (640, 480)}}
+    scan = {"quality": {"render_px": (2550, 3300)}}
+    assert bench_competitors._quality_workers([small], 2) == 2
+    assert bench_competitors._quality_workers([small, scan], 3) == 1
+    assert bench_competitors._quality_workers([small, {"quality": {"ssim": 1.0}}], 3) == 1
+
+
+def test_quality_scores_identical_files_once_and_releases_the_file_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, duplicate, distinct = [tmp_path / f"{name}.pdf" for name in ("A", "B", "C")]
+    with pikepdf.new() as pdf:
+        for offset in (3, 8):
+            page = pdf.add_blank_page(page_size=(48, 48))
+            page.Contents = pdf.make_stream(f"{offset} 6 12 20 re f".encode())
+        pdf.save(first)
+    data = first.read_bytes()
+    duplicate.write_bytes(data)
+    distinct.write_bytes(data[:-1] + b"\r")  # same size and appearance, different bytes
+    scored = []
+    pools = []
+    measure = bench_competitors.measure_output
+
+    def record_input(in_path, out_path, positions):
+        scored.append(Path(out_path))
+        return measure(in_path, out_path, positions)
+
+    def make_pool(workers):
+        assert workers == 2  # the two distinct outputs
+        pool = ThreadPoolExecutor(max_workers=1)
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(bench_competitors, "measure_output", record_input)
+    monkeypatch.setattr(bench_competitors, "_quality_pool", make_pool)
+    compare = HeadToHead([], {}, 0, None)
+    rows = compare._measure(data, [first, None, distinct, duplicate], [0, 1], 3)
+    assert scored == [first, distinct]
+    assert rows[0] == rows[2] == rows[3]
+    assert rows[0] is not None
+    assert rows[0].error is None
+    assert rows[0].page_ssims == [1.0, 1.0]
+    assert rows[0].text_chars_out == 0
+    assert rows[1] is None
+    with pytest.raises(RuntimeError, match="shutdown"):
+        pools[0].submit(lambda: None)
