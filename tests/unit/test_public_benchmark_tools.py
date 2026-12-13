@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pikepdf
 import pytest
+from PIL import Image
 
-from scripts import bench_competitors
+from scripts import bench_competitors, bench_corpus
 from scripts.bench_competitors import BINARY_TOOLS, HeadToHead, Match, Row, relate
 from scripts.bench_corpus import census_summary, compare_metrics, scan_pdf
 from scripts.fetch_corpus import fetch_one
@@ -147,3 +148,23 @@ def test_quality_scores_identical_files_once_and_releases_the_file_pool(
     assert rows[1] is None
     with pytest.raises(RuntimeError, match="shutdown"):
         pools[0].submit(lambda: None)
+
+
+def test_full_render_equality_checks_every_colour_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Image.new("RGB", (23, 19), (30, 100, 200))
+    changed = source.copy()
+    changed.putpixel((22, 18), (30, 100, 201))
+    expected = bench_corpus.ssim_score(source, changed), bench_corpus.ssim_detail(source, changed)
+    assert expected[1].ssim_colour < 1.0
+    with monkeypatch.context() as patch:
+
+        def unexpected(*args: object) -> None:
+            pytest.fail("Identical renders should not allocate floating-point SSIM maps")
+
+        patch.setattr(bench_corpus, "ssim_detail", unexpected)
+        patch.setattr(bench_corpus, "ssim_score", unexpected)
+        assert bench_corpus._page_ssim(source, source.copy()) == (
+            1.0,
+            bench_corpus.SsimDetail(1.0, 1.0, 1.0),
+        )
+    assert bench_corpus._page_ssim(source, changed) == expected

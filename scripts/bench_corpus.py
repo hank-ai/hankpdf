@@ -131,7 +131,7 @@ from typing import Any, Literal
 import numpy as np
 import pikepdf
 import pypdfium2 as pdfium
-from PIL import Image
+from PIL import Image, ImageChops
 from scipy.ndimage import uniform_filter  # type: ignore[import-untyped]
 
 from hankpdf import CompressError, CompressOptions, compress
@@ -929,6 +929,16 @@ def ssim_detail(src: Image.Image, out: Image.Image) -> SsimDetail:
     )
 
 
+def _page_ssim(src: Image.Image, out: Image.Image) -> tuple[float, SsimDetail]:
+    """Score the full renders. Identical RGB samples have SSIM one in every window."""
+    if src.mode == out.mode == "RGB" and src.size == out.size and min(src.size) >= _SSIM_WIN:
+        with ImageChops.difference(src, out) as difference:
+            if difference.getbbox() is None:
+                return 1.0, SsimDetail(ssim_colour=1.0, tile_min=1.0, tile_min_colour=1.0)
+    detail = ssim_detail(src, out)
+    return ssim_score(src, out), detail
+
+
 @dataclass
 class QualityPage:
     """Quality numbers for one measured page."""
@@ -1010,10 +1020,10 @@ def measure_quality(
             if single is not None and single.pixels > 0:
                 out_max = max((r.pixels for r in out_scans[pos].images), default=0)
                 layer_ratio = out_max / single.pixels
-            detail = ssim_detail(src_img, out_img)
+            luma, detail = _page_ssim(src_img, out_img)
             qp = QualityPage(
                 pos=pos,
-                ssim=ssim_score(src_img, out_img),
+                ssim=luma,
                 render_px=src_img.size,
                 render_capped=capped,
                 src_colour=_page_has_color(src_img),
