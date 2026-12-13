@@ -1185,8 +1185,8 @@ INDEXED_MAX_COLOURS: Final = 256
 # below MAX_BOMB_PIXELS); it stops at the first chunk past 256 colours.
 _COLOUR_COUNT_CHUNK: Final = 1 << 20
 # The colour counts of the quantised search, largest first. The search
-# stops at the first count that fails the guard or is not smaller, so one
-# image costs at most len(QUANTISE_COLOURS) quantisations and guard scores.
+# stops at the first count that fails the raw guard or is not smaller.
+# Larger candidates are rebuilt only if the reader rejects the cheapest.
 QUANTISE_COLOURS: Final = (256, 128, 64, 32, 16)
 
 
@@ -1393,33 +1393,66 @@ def _quantise(
 QUANTISE_METHOD: Final = Image.Quantize.MEDIANCUT
 
 
-def _search_quantised(
-    reference: Image.Image, floors: GuardFloors, size: tuple[int, int], size_limit: int
+def _guarded_palette(
+    reference: Image.Image, floors: GuardFloors, size: tuple[int, int], colours: int
 ) -> StreamEdit | None:
-    """Return the smallest quantised Indexed form that holds the guard, or None.
+    from hankpdf import check_abort  # noqa: PLC0415 - the worker owns the cancellation event
 
-    The colour counts of QUANTISE_COLOURS are tried from the largest; the
-    search stops at the first count that fails the guard or is not smaller
-    than the one before. A form must also be at most ``size_limit`` bytes.
-    """
-
-    best: StreamEdit | None = None
-    for colours in QUANTISE_COLOURS:
-        quantised = _quantise(reference, colours, QUANTISE_METHOD, dither=False)
+    check_abort()
+    with _quantise(reference, colours, QUANTISE_METHOD, dither=False) as quantised:
         indices, lookup, used = _palette_parts(quantised)
         decoded = quantised.convert("RGB")
-        quantised.close()
-        holds = guard_scores(reference, decoded, floors).holds(floors)
-        decoded.close()
-        if not holds:
-            break
-        edit = _indexed_edit(indices, lookup, used, size)
-        if best is not None and edit.stored_length >= best.stored_length:
+    with decoded:
+        if not guard_scores(reference, decoded, floors).holds(floors):
+            return None
+    return _indexed_edit(indices, lookup, used, size)
+
+
+def _search_quantised(
+    reference: Image.Image,
+    floors: GuardFloors,
+    size: tuple[int, int],
+    size_limit: int,
+    alternatives: list[tuple[int, int]],
+) -> StreamEdit | None:
+    """Find the smallest raw-guarded palette. Record larger choices by count and size."""
+    best: StreamEdit | None = None
+    for colours in QUANTISE_COLOURS:
+        edit = _guarded_palette(reference, floors, size, colours)
+        if edit is None or (best is not None and edit.stored_length >= best.stored_length):
             break
         best = edit
-    if best is None or best.stored_length > size_limit:
+        if edit.stored_length <= size_limit:
+            alternatives.append((colours, edit.stored_length))
+    if not alternatives:
         return None
+    alternatives.pop()  # the cheapest form is already encoded
     return best
+
+
+def _retry_rendered_palette(
+    reference: Image.Image,
+    floors: GuardFloors,
+    alternatives: list[tuple[int, int]],
+    prove: Callable[[StreamEdit], None],
+    max_bytes: int,
+) -> StreamEdit | None:
+    # The initial search recorded strictly decreasing sizes. Recreate only
+    # the eligible palettes, cheapest first, one at a time after a reader rejection.
+    for colours, length in reversed(alternatives):
+        if length > max_bytes:
+            break
+        edit = _guarded_palette(reference, floors, reference.size, colours)
+        if edit is None or edit.stored_length > max_bytes:
+            continue
+        try:
+            prove(edit)
+        except _KeepError as error:
+            if error.reason != KEEP_RENDER_CHECK:
+                raise
+            continue
+        return edit
+    return None
 
 
 def _palette_parts(quantised: Image.Image) -> tuple[np.ndarray, bytes, int]:
@@ -2266,6 +2299,7 @@ def _lossless_branch_forms(
     flate: StreamEdit,
     settings: InplaceSettings,
     *,
+    palette_alternatives: list[tuple[int, int]],
     indexed_ok: bool = True,
 ) -> list[tuple[StreamEdit, str]]:
     """Return the stored forms of a grey or RGB image that hold their rule, best first.
@@ -2291,7 +2325,9 @@ def _lossless_branch_forms(
     lossy_limit = int((1.0 - JPEG_MIN_GAIN) * best.stored_length)  # int-ok: a byte count of ours
     lossy: list[tuple[StreamEdit, str]] = []
     if indexed_ok and exact is None and reference.mode == "RGB":
-        quantised = _search_quantised(reference, settings.floors, size, lossy_limit)
+        quantised = _search_quantised(
+            reference, settings.floors, size, lossy_limit, palette_alternatives
+        )
         if quantised is not None:
             lossy.append((quantised, REPLACE_LOSSLESS_TO_QUANTISED))
     # Every 8-bit grey or RGB image is a JPEG candidate: the guard and
@@ -2407,6 +2443,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
     mode = _PIL_MODES[components]
 
     high = JPEG_MAX_QUALITY
+    palette_alternatives: list[tuple[int, int]] = []
     forms: list[tuple[StreamEdit, str]]
     if is_dct:
         parms = _single_parms(obj)
@@ -2472,7 +2509,13 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
             forms = [(flate, REPLACE_LOSSLESS_REDEFLATED)]
         else:
             forms = _lossless_branch_forms(
-                reference, components, size, flate, settings, indexed_ok=not soft.matte
+                reference,
+                components,
+                size,
+                flate,
+                settings,
+                palette_alternatives=palette_alternatives,
+                indexed_ok=not soft.matte,
             )
 
     smask_edit = _smask_edit(smask, size) if (smask is not None and downsample) else None
@@ -2516,6 +2559,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
                 REPLACE_JPEG_DOWNSAMPLED,
                 REPLACE_JPEG_REQUANTISED,
                 REPLACE_LOSSLESS_TO_JPEG,
+                REPLACE_LOSSLESS_TO_QUANTISED,
             }:
                 continue
             limit = len(src.raw) + smask_len - smask_total - 1
@@ -2527,8 +2571,13 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
             for other, other_reason in forms:
                 if other_reason in _LOSSLESS_REPLACE:
                     limit = min(limit, int((1.0 - JPEG_MIN_GAIN) * other.stored_length))
-            retry = _retry_rendered_jpeg(reference, settings, prove, max_bytes=limit, high=high)
-            if retry is None and not is_dct:
+            if reason == REPLACE_LOSSLESS_TO_QUANTISED:
+                retry = _retry_rendered_palette(
+                    reference, settings.floors, palette_alternatives, prove, limit
+                )
+            else:
+                retry = _retry_rendered_jpeg(reference, settings, prove, max_bytes=limit, high=high)
+            if retry is None and reason == REPLACE_LOSSLESS_TO_JPEG:
                 # Near-lossless JPEG can still beat a large lossless source.
                 # JPEG sources always retain their original quality ceiling.
                 retry = _retry_rendered_jpeg(

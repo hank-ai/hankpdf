@@ -1,25 +1,27 @@
-"""An embedded RGB profile can change which JPEG quality a PDF reader accepts."""
+"""Compression choices for illustrations with embedded RGB profiles."""
 
 from __future__ import annotations
 
 import io
+import math
+import struct
 import zlib
 
 import numpy as np
 import numpy.typing as npt
 import pikepdf
 import pypdfium2 as pdfium
-from PIL import Image, ImageCms
+from PIL import Image, ImageCms, ImageDraw, ImageFont
 
 from hankpdf import CompressOptions, compress
 from hankpdf.engine.inplace import GuardFloors, estimate_jpeg_quality, guard_scores
 
 
-def _illustration(samples: npt.NDArray[np.uint8]) -> bytes:
+def _illustration(samples: npt.NDArray[np.uint8], profile: bytes | None = None) -> bytes:
     height, width = samples.shape[:2]
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(width, height))
-        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        profile = profile or ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
         image = pdf.make_stream(
             zlib.compress(samples.tobytes()),
             Type=pikepdf.Name.XObject,
@@ -89,5 +91,64 @@ def test_high_quality_jpeg_can_still_shrink_a_lossless_colour_gradient() -> None
             quality = estimate_jpeg_quality(jpeg)
             assert quality is not None
             assert quality > 95
+    floors = GuardFloors(mean=0.985, luma_tile=0.90, colour_tile=0.60)
+    assert guard_scores(_render(source), _render(result), floors).holds(floors)
+
+
+def _wide_gamut_profile() -> bytes:
+    # Display P3 uses the sRGB tone curves. Replace the three D50-adapted
+    # XYZ colorants (ICC signed 16.16 numbers) in a generated matrix profile.
+    data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    data[84:100] = bytes(16)  # clear the optional profile ID after editing
+    colorants = {
+        b"rXYZ": (33758, 15807, -69),
+        b"gXYZ": (19135, 45367, 2744),
+        b"bXYZ": (10296, 4362, 51385),
+    }
+    (count,) = struct.unpack_from(">I", data, 128)
+    for pos in range(132, 132 + 12 * count, 12):
+        tag, offset, _ = struct.unpack_from(">4sII", data, pos)
+        if tag in colorants:
+            struct.pack_into(">iii", data, offset + 8, *colorants[tag])
+    return bytes(data)
+
+
+def test_profiled_chart_uses_the_smallest_palette_that_passes_the_reader() -> None:
+    width, height, scale = 288, 212, 3
+    y, x = np.indices((height * scale, width * scale), dtype=np.float32)
+    colors = np.stack(
+        (
+            70 + 30 * x / (width * scale),
+            55 + 20 * y / (height * scale),
+            59 + 22 * x / (width * scale),
+        ),
+        axis=2,
+    )
+    chart = Image.fromarray(colors.astype(np.uint8))
+    pen = ImageDraw.Draw(chart)
+    for i, color in enumerate(np.random.default_rng(504).integers(15, 245, (14, 3))):
+        left = scale * (8 + (i % 7) * 39)
+        top = scale * (10 + (i // 7) * 91)
+        box = (left, top, left + 28 * scale, top + int(35 + 8 * math.cos(i)) * scale)
+        pen.rounded_rectangle(box, radius=4 * scale, fill=tuple(color))
+    font = ImageFont.load_default(size=33)
+    for i in range(4):
+        pen.text(
+            (8 * scale, (65 + 33 * i) * scale),
+            f"Spring print catalog  /  {i * 32 + 17}",
+            font=font,
+            fill=(15 + 8 * i, 57, 80),
+        )
+    samples = np.asarray(chart.resize((width, height), Image.Resampling.LANCZOS))
+    source = _illustration(samples, profile=_wide_gamut_profile())
+    result, report = compress(
+        source, CompressOptions(max_workers=1, min_ratio=0, jpeg_encoder="pillow")
+    )
+    assert report.images_replaced_in_place == 1
+    with pikepdf.open(io.BytesIO(result)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Art
+        assert image.ColorSpace[0] == pikepdf.Name.Indexed
+        assert int(image.ColorSpace[2]) + 1 == 128
+    assert len(result) < 8000
     floors = GuardFloors(mean=0.985, luma_tile=0.90, colour_tile=0.60)
     assert guard_scores(_render(source), _render(result), floors).holds(floors)
