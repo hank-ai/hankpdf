@@ -927,14 +927,14 @@ def _requantised(colour: str, scan: str, storage: str) -> InplaceInput:
         ("rgb420", "baseline", "flate-dct"): {"size": (64, 48), "seed": 7, "sigma": 1},
         ("rgb420", "progressive", "dct"): {"size": (240, 200), "seed": 7, "sigma": 4},
         ("rgb420", "progressive", "flate-dct"): {"size": (120, 100), "seed": 7, "sigma": 3},
-        ("rgb444", "baseline", "dct"): {"size": (48, 40), "seed": 11, "sigma": 10},
+        ("rgb444", "baseline", "dct"): {"size": (48, 40), "seed": 7, "sigma": 18},
         ("rgb444", "baseline", "flate-dct"): {
             "size": (96, 80),
             "seed": 11,
             "sigma": 3,
             "chroma_detail": 200,
         },
-        ("rgb444", "progressive", "dct"): {"size": (120, 100), "seed": 7, "sigma": 6},
+        ("rgb444", "progressive", "dct"): {"size": (120, 100), "seed": 7, "sigma": 7},
         ("rgb444", "progressive", "flate-dct"): {
             "size": (240, 200),
             "seed": 7,
