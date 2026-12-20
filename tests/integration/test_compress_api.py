@@ -327,3 +327,94 @@ def test_progress_event_verifier_passed_is_none_when_skipped() -> None:
         assert e.verifier_passed is None, (
             f"expected verifier_passed=None under skip_verify, got {e.verifier_passed!r}"
         )
+
+
+@pytest.mark.integration
+def test_rewritten_form_keeps_an_editable_widget_and_link() -> None:
+    """Open, fill and save a real field after a full-document rewrite."""
+    from pikepdf import Array, Dictionary, Name
+    from pikepdf.form import Form
+
+    original = io.BytesIO()
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(180, 144))
+        target = pdf.add_blank_page(page_size=(180, 144))
+        # A scan can trigger a page rebuild. The field must veto that
+        # rebuild and stay editable over the image.
+        scan = pdf.make_stream(
+            bytes(232 + (x * y) % 24 for y in range(144) for x in range(180)),
+            Type=Name.XObject,
+            Subtype=Name.Image,
+            Width=180,
+            Height=144,
+            ColorSpace=Name.DeviceGray,
+            BitsPerComponent=8,
+        )
+        page.Resources = Dictionary(XObject=Dictionary(Scan=scan))
+        page.Contents = pdf.make_stream(b"q 180 0 0 144 0 0 cm /Scan Do Q")
+        font = pdf.make_indirect(
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)
+        )
+        resources = Dictionary(Font=Dictionary(Helv=font))
+        appearance = pdf.make_stream(
+            b"/Tx BMC q BT /Helv 12 Tf 0 g 2 9 Td (120) Tj ET Q EMC",
+            Type=Name.XObject,
+            Subtype=Name.Form,
+            BBox=Array([0, 0, 140, 30]),
+            Resources=resources,
+        )
+        field = pdf.make_indirect(Dictionary(FT=Name.Tx, T="Reference", V="120"))
+        widget = pdf.make_indirect(
+            Dictionary(
+                Type=Name.Annot,
+                Subtype=Name.Widget,
+                AP=Dictionary(N=appearance),
+                Parent=field,
+                Rect=Array([10, 60, 150, 90]),
+                P=page.obj,
+                F=4,
+            )
+        )
+        field.Kids = Array([widget])
+        link = pdf.make_indirect(
+            Dictionary(
+                Type=Name.Annot,
+                Subtype=Name.Link,
+                Rect=Array([10, 12, 110, 30]),
+                Dest=Array([target.obj, Name.Fit]),
+            )
+        )
+        page.Annots = Array([widget, link])
+        pdf.Root.AcroForm = pdf.make_indirect(
+            Dictionary(
+                Fields=Array([field]),
+                DA="/Helv 12 Tf 0 g",
+                DR=resources,
+            )
+        )
+        pdf.save(original, compress_streams=False)
+
+    output, report = compress(original.getvalue(), CompressOptions(min_ratio=0, max_workers=1))
+    assert report.status == "ok"
+    assert "page-1-form-fields-kept-page-not-rebuilt" in report.warnings
+    saved = io.BytesIO()
+    with pikepdf.open(io.BytesIO(output), attempt_recovery=False) as pdf:
+        form = Form(pdf)
+        assert form["Reference"].value == "120"
+        before = pdf.pages[0].Annots[0].AP.N.read_bytes()
+        assert b"(120)" in before
+        form["Reference"].value = "912"
+        pdf.generate_appearance_streams()
+        pdf.save(saved)
+
+    with pikepdf.open(io.BytesIO(saved.getvalue()), attempt_recovery=False) as pdf:
+        assert Form(pdf)["Reference"].value == "912"
+        widget, link = pdf.pages[0].Annots
+        assert widget.Subtype == Name.Widget
+        assert widget.P.objgen == pdf.pages[0].objgen
+        assert widget.Parent.objgen == pdf.Root.AcroForm.Fields[0].objgen
+        assert widget.Parent.Kids[0].objgen == widget.objgen
+        assert widget.AP.N.read_bytes() != before
+        assert b"(912)" in widget.AP.N.read_bytes()
+        assert link.Subtype == Name.Link
+        assert link.Dest[0].objgen == pdf.pages[1].objgen
