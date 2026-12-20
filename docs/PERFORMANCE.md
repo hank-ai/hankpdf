@@ -30,17 +30,19 @@ PYTHON_CPU_COUNT=3 OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 \
 
 Save the fixture manifest before the run. Use that copy for both commands below.
 Use a new output directory for each revision. Keep the report and the manifest private.
+Give each fixture a public ID. Without an ID, the benchmark uses the filename stem.
 
 ```sh
-uv run --frozen python scripts/bench_corpus.py --manifest "$MANIFEST" \
-  --label fixed --sample-pages 0 --out "$OUT" \
-  --competitors qpdf,ocrmypdf,ghostscript-ebook,ghostscript-screen
+uv run --frozen python scripts/run_capped.py --max-gb 4 -- \
+  uv run --frozen python scripts/bench_corpus.py --manifest "$MANIFEST" \
+    --label fixed --sample-pages 0 --out "$OUT" \
+    --competitors qpdf,ocrmypdf,ghostscript-ebook,ghostscript-screen
 uv run --frozen python -m scripts.bench_fixed "$OUT/fixed.json" --manifest "$MANIFEST"
 ```
 
 The second command reads a trusted report from the same checkout.
 It checks each fixture ID, input SHA-256, byte count, page count and certification tag.
-It counts each distinct input once. It rejects conflicting repeats.
+It counts each distinct input once. It rejects conflicting byte counts and page scores on repeats.
 It reports certified copies separately because their runs permit signature changes.
 
 The comparison uses only the selected mode for all four rivals.
@@ -48,10 +50,11 @@ The `HEAD2HEAD` lines can use a different mode for each rival.
 `settings` distinguishes the default options from a worker override and other diagnostic settings.
 The full-page example above with three workers has a worker override.
 
-The smallest rival within 0.002 of both HankPDF similarity scores supplies the paired byte count.
+Each rival score must be at least the corresponding HankPDF score minus 0.002.
+Use the smallest rival that meets both requirements for the paired byte count.
 If HankPDF beats every rival at matched quality, use the smallest rival overall.
 A potential win requires a rewrite more than 1% smaller than the selected rival.
-HankPDF must also reach both of that rival's scores within 0.002.
+Each HankPDF score must also be at least the corresponding rival score minus 0.002.
 A loss to any rival prevents a win. Unchanged files cannot win.
 Check `relations` for lower-quality undercuts and losses on unchanged files.
 

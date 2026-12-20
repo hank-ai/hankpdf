@@ -72,7 +72,7 @@ def _identity(fixture: Record, group: Record) -> tuple[Record, Record]:
     signed = CERTIFIED_TAG in fixture.get("tags", [])
     if (
         group["available"] is not True
-        or comparison["label"] != fixture["id"]
+        or comparison["label"] != group["id"]
         or not re.fullmatch("[0-9a-f]{64}", fixture["sha256"])
         or comparison["input_sha256"] != fixture["sha256"]
         or source["in_bytes"] != fixture["bytes"]
@@ -150,6 +150,7 @@ class Trial:
     chosen: Row | None
     rivals: dict[str, Row | None]
     missing: set[str]
+    page_scores: dict[str, list[float]]
 
 
 def _trial(fixture: Record, group: Record, mode: str) -> Trial:
@@ -159,14 +160,20 @@ def _trial(fixture: Record, group: Record, mode: str) -> Trial:
         raise ValueError
     missing = {t for t in BINARY_TOOLS if t not in outputs or outputs[t]["status"] == "not_run"}
     pages = fixture["pages"]
+    chosen = None if source["refusal"] else _selected(source, comparison, mode)
+    scores = {t: outputs[t]["page_ssims"] for t in BINARY_TOOLS if t not in missing}
+    if chosen:
+        for measure in ("ssim", "ssim_colour"):
+            scores[measure] = [page["quality"][measure] for page in source["pages"]]
     return Trial(
         comparison["certified"],
         fixture["bytes"],
         pages,
         source["status"],
-        None if source["refusal"] else _selected(source, comparison, mode),
+        chosen,
         {t: _measured(outputs[t], pages) for t in BINARY_TOOLS if t not in missing},
         missing,
+        scores,
     )
 
 
@@ -204,7 +211,11 @@ def summarize(report: Record, manifest: Record) -> Record:
     """Return aggregate results. Reject inconsistent identities and repeated measurements."""
     settings = _settings(report)
     mode = report["options"]["mode"]
-    frozen = _index(manifest["fixtures"], "id")
+    fixtures = [
+        entry if entry.get("id") is not None else dict(entry, id=Path(entry["filename"]).stem)
+        for entry in manifest["fixtures"]
+    ]
+    frozen = _index(fixtures, "id")
     groups = _index(report["sets"], "id")
     if not frozen or frozen.keys() != groups.keys():
         raise ValueError
@@ -273,16 +284,25 @@ def summarize(report: Record, manifest: Record) -> Record:
     }
 
 
+def _read(path: Path, role: str, parser: argparse.ArgumentParser) -> Record:
+    try:
+        return json.loads(path.read_bytes())
+    except OSError:
+        parser.error(f"Cannot read the {role}.")
+    except ValueError:
+        parser.error(f"Invalid JSON in the {role}.")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--manifest", type=Path, required=True, help="Frozen fixture manifest")
     args = parser.parse_args(argv)
+    report = _read(args.report, "report", parser)
+    manifest = _read(args.manifest, "manifest", parser)
     try:
-        result = summarize(
-            json.loads(args.report.read_bytes()), json.loads(args.manifest.read_bytes())
-        )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        result = summarize(report, manifest)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         parser.error("Check the fixture identities, options and full-page measurements.")
     print(json.dumps(result, indent=2))
     return 0 if result["complete"] else 2

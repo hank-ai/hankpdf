@@ -134,6 +134,55 @@ def test_conflicting_duplicate_cannot_depend_on_report_order():
         summarize(report, manifest)
 
 
+def test_equal_averages_cannot_hide_different_pages():
+    report, manifest = sample("a", "a")
+    for index, group in enumerate(report["sets"]):
+        manifest["fixtures"][index]["pages"] = 2
+        (source,) = group["file_results"]
+        source["pages_total"] = 2
+        source["pages"].append(dict(source["pages"][0], index=1))
+        (comparison,) = group["head2head"]
+        for row in comparison["competitors"] + comparison["hankpdf_modes"]:
+            row["page_ssims"] = [0.99, 0.99]
+        comparison["competitors"][0]["page_ssims"] = [0.98, 1.0] if index else [1.0, 0.98]
+    with pytest.raises(ValueError):
+        summarize(report, manifest)
+
+
+def test_implicit_fixture_id_and_certified_refusal(tmp_path, capsys):
+    report, manifest = sample("a", "c")
+    entry = manifest["fixtures"][0]
+    entry["filename"] = entry.pop("id") + ".pdf"
+    certified = report["sets"][1]
+    certified["file_results"][0].update(status="refused", refusal="CertifiedPDFError")
+    certified["head2head"][0]["hankpdf_modes"][1].update(status="refused", candidate=False)
+    source = tmp_path / "report.json"
+    frozen = tmp_path / "manifest.json"
+    source.write_text(json.dumps(report))
+    frozen.write_text(json.dumps(manifest))
+    assert main([str(source), "--manifest", str(frozen)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["certified_incomplete"] == 1
+    assert result["paired_documents"] == 1
+    assert result["paired_hankpdf_bytes"] == 900
+    assert result["paired_external_bytes"] == 1000
+
+
+def test_input_errors_name_the_role_without_exposing_paths_or_contents(tmp_path, capsys):
+    report = tmp_path / "sensitive-report"
+    manifest = tmp_path / "sensitive-manifest"
+    for message in ("Cannot read the report", "Invalid JSON in the manifest"):
+        with pytest.raises(SystemExit) as exc:
+            main([str(report), "--manifest", str(manifest)])
+        assert exc.value.code == 2
+        output = capsys.readouterr()
+        assert not output.out
+        assert message in output.err
+        assert "sensitive" not in output.err
+        report.write_text("{}")
+        manifest.write_text("sensitive data")
+
+
 def test_incomplete_tool_or_page_does_not_contribute_paired_bytes(tmp_path, capsys):
     report, manifest = sample("a", "b", "c", "d")
     report["sets"][0]["head2head"][0]["competitors"].pop(0)
