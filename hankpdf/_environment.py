@@ -306,7 +306,7 @@ def _probe_openjpeg() -> tuple[str | None, str | None]:
 
     Returns ``(found, error_reason)``. ``found`` is the string
     ``"available"`` (we cannot extract a precise OpenJPEG version
-    through the Pillow API; what matters is whether encode works).
+    from the encode result). The version check uses Pillow features.
     Failure modes:
 
     * ``"missing"`` - Pillow has no JPEG2000 plugin compiled in.
@@ -538,31 +538,25 @@ def _openjpeg_version() -> str | None:
 
 def _check_openjpeg(failures: list[EnvFailure]) -> str | None:
     """Check that Pillow can encode JPEG 2000, and that its OpenJPEG is at the floor."""
-    ver, err = _probe_openjpeg()
+    _, err = _probe_openjpeg()
     found = _openjpeg_version()
-    if err is None and found is not None and not _meets_floor(found, OPENJPEG_FLOOR):
-        failures.append(
-            EnvFailure(
-                component="openjpeg",
-                reason="below-floor",
-                found=found,
-                required=OPENJPEG_FLOOR,
-                install_hint=_install_hint_openjpeg(),
-            )
-        )
-        return found
-    if err is None and found is not None:
-        return found
+    if err is None:
+        if not found or not _VERSION_RE.fullmatch(found):
+            err = "unparseable"
+        elif not _meets_floor(found, OPENJPEG_FLOOR):
+            err = "below-floor"
     if err is not None:
         failures.append(
             EnvFailure(
                 component="openjpeg",
                 reason=err,
+                found=found,
                 required=OPENJPEG_FLOOR,
                 install_hint=_install_hint_openjpeg(),
             )
         )
-    return ver
+        return None
+    return found
 
 
 @cache

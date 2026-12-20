@@ -69,3 +69,26 @@ def test_cli_quiet_suppresses_verifier_banner(tmp_path, capsys) -> None:
     assert rc == 0
     err = capsys.readouterr().err
     assert "verifier was SKIPPED" not in err
+
+
+@pytest.mark.integration
+def test_failed_verification_progress_preserves_stdout(tmp_path, capsys, monkeypatch) -> None:
+    from hankpdf import ProgressEvent
+    from hankpdf.exceptions import EnvironmentError as HankEnvError
+
+    def fail(data, *, progress_callback, **kwargs):
+        progress_callback(ProgressEvent("triage_complete", "start", total=1))
+        progress_callback(
+            ProgressEvent("page_done", "done", current=1, total=1, verifier_passed=False)
+        )
+        msg = "OCR language unavailable"
+        raise HankEnvError(msg)
+
+    source = tmp_path / "input.pdf"
+    _make_blank_pdf(source)
+    monkeypatch.setattr("hankpdf.cli.main.compress", fail)
+    assert main([str(source), "-o", "-", "--verify"]) == 17
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    assert "verifier FAIL" in streams.err
+    assert "E-ENV-MISSING" in streams.err

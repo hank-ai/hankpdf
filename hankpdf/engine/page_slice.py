@@ -775,7 +775,7 @@ class PageSlicer:
                     # A bound ran out or an object could not be read. The
                     # comparisons kept for later slices can be partial.
                     self._failed = True
-            plain = save_pdf(single)
+            plain = save_pdf(single, preserve_image_bytes=True)
             if self._failed or dropped:
                 # qpdf dropped a reference that pdfium can draw through.
                 return PageSlice(
@@ -797,6 +797,10 @@ class PageSlicer:
                     optional_content=True,
                     context_complete=False,
                 )
-            return PageSlice(data=save_pdf(single), page_bytes=len(plain), optional_content=True)
+            return PageSlice(
+                data=save_pdf(single, preserve_image_bytes=True),
+                page_bytes=len(plain),
+                optional_content=True,
+            )
         finally:
             single.close()

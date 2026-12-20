@@ -113,3 +113,22 @@ def test_image_export_partial_write_is_atomic(
 
     with Image.open(tmp_path / "page_001.jpg") as first:
         first.verify()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("failed_write", "pages"), [(1, []), (2, []), (2, ["--pages", "1,2"])])
+def test_failed_encrypted_split_warns_for_retained_files_only(
+    tmp_path, monkeypatch, capsys, failed_write, pages
+) -> None:
+    source = _make_pdf_with_payload(tmp_path)
+    locked = tmp_path / "locked.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.save(locked, encryption=pikepdf.Encryption(owner="owner", user="read"))
+    args = [str(locked), "-o", str(tmp_path / "out.pdf"), "--quiet", "--min-input-mb", "10"]
+    assert main([*args, "--pages", "1"]) == 10
+    capsys.readouterr()
+    monkeypatch.setenv("HANKPDF_PASSWORD", "read")
+    _install_flaky_partial_writer(monkeypatch, tmp_path, failed_write, "storage failure")
+    assert main([*args, *pages, "--max-output-mb", "0.0005"]) == 30
+    assert capsys.readouterr().err.count("W-OUTPUT-NOT-ENCRYPTED") == failed_write - 1
+    assert len(list(tmp_path.glob("out_*.pdf"))) == failed_write - 1

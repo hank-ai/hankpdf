@@ -11,7 +11,7 @@ regex can't detect truncation within the current chunk index range
 proves the partial file holds every byte (write loop, fsync, size check),
 then uses ``Path.replace()`` (POSIX ``rename(2)``, atomic on a
 same-filesystem boundary) to swing the final name into place. On any
-failure the ``.partial`` sibling is removed and an :class:`OSError` is
+failure after creation the partial file is removed and an :class:`OSError` is
 raised; the final name is never touched, so a previous complete file at
 that name survives.
 """
@@ -37,14 +37,8 @@ def _check_size(fd: int, tmp: Path, expected: int) -> None:
         raise OSError(errno.EIO, msg, str(tmp))
 
 
-def _write_partial_posix(tmp: Path, data: bytes) -> None:
-    """Write every byte of ``data`` to ``tmp``, fsync it and check its size.
-
-    ``O_NOFOLLOW`` refuses a pre-placed symlink at the partial path
-    (defends a tenant-shared output dir against a swap attack).
-    """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    fd = os.open(str(tmp), flags, 0o644)
+def _write_partial(fd: int, tmp: Path, data: bytes) -> None:
+    """Write and check the file that this invocation created."""
     try:
         view = memoryview(data)
         written = 0
@@ -63,20 +57,6 @@ def _write_partial_posix(tmp: Path, data: bytes) -> None:
         _check_size(fd, tmp, total)
     finally:
         os.close(fd)
-
-
-def _write_partial_windows(tmp: Path, data: bytes) -> None:
-    """Handle-based write with the same guarantees as the POSIX branch.
-
-    Windows has no ``O_NOFOLLOW`` equivalent without ctypes. A buffered
-    file object writes every byte or raises; flush + fsync then push it to
-    disk, and the size check proves the result.
-    """
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-        _check_size(fh.fileno(), tmp, len(data))
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -104,27 +84,19 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     disk with ``len(data)``. Only then does it :meth:`Path.replace` into
     ``path``. After the rename, POSIX fsyncs the directory (best effort).
 
-    On any failure the partial file is removed and an :class:`OSError`
-    that names the cause is raised. The final name is never renamed over,
-    so the caller can rely on: ``path`` either holds all of ``data`` or is
-    unchanged.
-
-    Caller must ensure ``path.parent`` exists. Kept as a private helper
-    (underscore prefix) because the surface is tiny and should stay
-    internal; the name is load-bearing for tests that assert we use it.
+    The caller must create the output directory. If the partial file
+    already exists, the write stops. A failure before the rename leaves
+    the previous complete file intact.
     """
     tmp = path.with_suffix(path.suffix + PARTIAL_SUFFIX)
+    # Open outside the cleanup block. A partial from another run belongs
+    # to that run, including when it is a regular file.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o644)
     try:
-        if _IS_WINDOWS:
-            _write_partial_windows(tmp, data)
-        else:
-            _write_partial_posix(tmp, data)
+        _write_partial(fd, tmp, data)
         tmp.replace(path)
     except BaseException:
-        # Never leave a truncated sibling behind. ``missing_ok`` covers an
-        # O_NOFOLLOW refusal (the symlink is not ours to remove: unlink on
-        # a symlink removes the link, not the target, which is safe) and a
-        # failure before the file was created.
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise

@@ -248,6 +248,8 @@ class PageReach:
 
     #: {page index: the stream bytes that the page shares with another selected page}
     shared_bytes: dict[int, int]
+    # Only image streams can contribute to in-place savings.
+    shared_image_bytes: dict[int, int]
     #: {image object: the pages that reach it when they keep their content},
     #: or None when the index went past IMAGE_REACH_MAX_ENTRIES (unknown).
     kept: dict[ObjGen, frozenset[int]] | None
@@ -346,6 +348,10 @@ def page_reach(
     return PageReach(
         shared_bytes={
             i: sum(walk.sizes[og] for og in streams if reach_count[og] >= 2)  # noqa: PLR2004
+            for i, streams in per_page.items()
+        },
+        shared_image_bytes={
+            i: sum(walk.sizes[og] for og in streams if og in walk.images and reach_count[og] > 1)
             for i, streams in per_page.items()
         },
         kept=None if rebuilt_index is None else kept_index,

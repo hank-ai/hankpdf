@@ -105,3 +105,25 @@ def test_environment_report_is_frozen() -> None:
     )
     with pytest.raises(AttributeError):
         report.python_version = "x"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("version", [None, "available", "2.5.3"])
+def test_doctor_rejects_unverified_openjpeg(monkeypatch, capsys, version) -> None:
+    from hankpdf.cli.main import main
+
+    monkeypatch.setattr("hankpdf._environment._probe_openjpeg", lambda: ("available", None))
+    monkeypatch.setattr("hankpdf._environment._openjpeg_version", lambda: version)
+    assert main(["--doctor"]) == 41
+    assert "openjpeg:" in capsys.readouterr().out
+    with pytest.raises(HankEnvError):
+        assert_environment_ready()
+
+
+def test_doctor_allows_absent_optional_encoder(monkeypatch) -> None:
+    from hankpdf.cli.main import main
+
+    monkeypatch.setattr(
+        "hankpdf._environment._probe",
+        lambda tool, parse: (None, "missing") if tool == "jbig2" else (TESSERACT_FLOOR, None),
+    )
+    assert main(["--doctor"]) == 0

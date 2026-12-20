@@ -282,3 +282,20 @@ def test_size_guard_keeps_compact_image_and_reports_why() -> None:
             kept.Resources.XObject.Im0.read_raw_bytes()
             == original.Resources.XObject.Im0.read_raw_bytes()
         )
+
+
+def test_fast_preserves_text_when_the_content_scan_is_incomplete() -> None:
+    import base64
+
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = io.BytesIO()
+    with pikepdf.open(io.BytesIO(vector_text_over_image_page())) as pdf:
+        stream = pdf.pages[0].Contents
+        drawing = stream.read_bytes()
+        stream.write(base64.a85encode(drawing) + b"~>", filter=pikepdf.Name.ASCII85Decode)
+        pdf.save(source, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none)
+    output, report = compress(source.getvalue(), CompressOptions(mode="fast", min_ratio=1.0))
+    assert "page-1-geometry-scan-incomplete-no-downsampling" in report.warnings
+    with pikepdf.open(io.BytesIO(output)) as saved:
+        assert saved.pages[0].Contents.read_bytes() == drawing

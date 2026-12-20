@@ -183,3 +183,88 @@ def test_empty_pages_spec_on_pdf_returns_usage_exit(tmp_path, capsys) -> None:  
     assert rc == 40, f"expected EXIT_USAGE=40, got {rc}"
     err = capsys.readouterr().err
     assert "--pages" in err
+
+
+@pytest.mark.integration
+def test_first_staged_failure_counts_the_prefetched_chunk(tmp_path, capsys, monkeypatch) -> None:
+    from hankpdf.cli.main import _ChunkWriter
+    from hankpdf.engine.chunking import Chunk
+
+    def fail(*args):
+        msg = "storage unavailable"
+        raise OSError(msg)
+
+    monkeypatch.setattr("hankpdf.cli.main._atomic_write_bytes", fail)
+    writer = _ChunkWriter(tmp_path / "doc.pdf", label=None, staged=True)
+    chunks = (Chunk(b"pdf", (i,), ()) for i in range(1000))
+    try:
+        assert writer.run([next(chunks), next(chunks)], chunks, 1000) == 30
+    finally:
+        writer.cleanup()
+    assert "0/1000" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.integration
+def test_termination_unwinds_staged_files_and_restores_handler(tmp_path, monkeypatch) -> None:
+    import os
+    import signal
+
+    from hankpdf.cli.main import _ChunkWriter, _finish_split_on_termination
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGTERM")
+    previous = signal.getsignal(signal.SIGTERM)
+    delivered = []
+    monkeypatch.setattr(signal, "raise_signal", delivered.append)
+
+    def stage_and_interrupt():
+        with _finish_split_on_termination():
+            writer = _ChunkWriter(tmp_path / "doc.pdf", None, staged=True)
+            try:
+                (writer.stage_dir / "1.pdf").write_bytes(b"staged")
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            finally:
+                writer.cleanup()
+
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        with pytest.raises(SystemExit):
+            stage_and_interrupt()
+        assert not list(tmp_path.iterdir())
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        assert delivered == [signal.SIGTERM]
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("staged", [False, True])
+def test_termination_at_first_rename_counts_only_published_chunk(
+    tmp_path, monkeypatch, staged
+) -> None:
+    import signal
+    from pathlib import Path
+
+    from hankpdf.cli.main import _ChunkWriter
+    from hankpdf.engine.chunking import Chunk
+
+    writer = _ChunkWriter(tmp_path / "out.pdf", None, staged=staged)
+    original = Path.replace
+
+    def interrupt(path, target):
+        result = original(path, target)
+        if target.parent == tmp_path:
+            writer.termination.terminate(signal.SIGTERM, None)
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    stream = (Chunk(b"complete", (i,), ()) for i in range(2))
+    try:
+        with pytest.raises(SystemExit):
+            writer.run([], stream, 2)
+    finally:
+        writer.cleanup()
+    assert writer.published == 1
+    assert (tmp_path / "out_001.pdf").read_bytes() == b"complete"
+    assert not (tmp_path / "out_002.pdf").exists()

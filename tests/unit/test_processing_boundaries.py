@@ -70,3 +70,20 @@ def test_required_letter_rebuild_refuses_768_mib_before_render(
                 mode="standard", strip_text_layer=True, max_workers=1, max_worker_memory_mb=768
             ),
         )
+
+
+def test_early_passthrough_reports_probe_protection(monkeypatch) -> None:
+    import hankpdf
+
+    monkeypatch.delenv("HANKPDF_INLINE_BELOW_PAGES", raising=False)
+    monkeypatch.setattr(hankpdf, "_WORKER_BOOT_WARNINGS", ["W-CAPS-FAILED"])
+    monkeypatch.setattr(job, "run_capped_job", lambda fn, *args, **kwargs: fn(*args))
+    _, report = hankpdf.compress(native_document(1), hankpdf.CompressOptions(min_input_mb=1))
+    assert "W-CAPS-FAILED" in report.warnings
+    monkeypatch.setattr(hankpdf, "_WORKER_BOOT_WARNINGS", [])
+    _, report = hankpdf.compress(
+        native_document(1), hankpdf.CompressOptions(min_input_mb=1, max_worker_memory_mb=0)
+    )
+    assert "worker-memory-cap-off" in report.warnings
+    warning = "workers-reduced-for-memory-8-to-2"
+    assert hankpdf._run_location_warnings([warning]) == (warning,)

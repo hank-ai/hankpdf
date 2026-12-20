@@ -339,8 +339,18 @@ Output:
                             (exit 30); the chunks written before it stay,
                             but staged chunks are removed, because their
                             names are not known.
+                            If cleanup fails, W-CHUNK-CLEANUP-FAILED
+                            warns that staged files can remain. An existing
+                            .partial file stops the write. HankPDF leaves
+                            it and the previous complete file unchanged.
                             An output at or below the cap is written to
-                            PATH as it is. A signed passthrough
+                            PATH as it is. If a size gate keeps the original
+                            and the user permits signature invalidation, a
+                            split or a page subset still invalidates the
+                            signature. The report records the final state.
+                            A certified input kept intact has the warning
+                            certified-signature-preserved.
+                            An explicit signed passthrough
                             (--preserve-signatures, signature_state
                             passthrough-preserved) is never split: a chunk
                             loses the signature. Over the cap it is
@@ -588,7 +598,7 @@ Reporting:
 Meta:
   -h, --help
   -V, --version
-  --doctor                   Print environment sanity report and exit.
+  --doctor                   Print the environment report. Exit 41 if a required dependency fails.
 ```
 
 ### 2.2 Exit codes
@@ -886,6 +896,7 @@ The CLI includes a bracketed code on diagnostic lines. Warnings describe the out
 - `W-MAX-OUTPUT-MB-STDOUT`
 - `W-OUTPUT-FORMAT-EXTENSION-OVERRIDE`
 - `W-CHUNKS-EXCEED-CAP`
+- `W-CHUNK-CLEANUP-FAILED`
 - `W-STALE-CHUNK-FILES`
 - `W-STALE-CHECK-FAILED`
 - `W-CHUNK-LINKS-REMOVED`

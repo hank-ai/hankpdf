@@ -16,9 +16,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import typing
@@ -52,6 +54,7 @@ from hankpdf import (
     compress,
     triage,
 )
+from hankpdf._environment import EnvironmentReport, _is_blocking_failure, get_environment_report
 from hankpdf.cli.warning_codes import CliErrorCode
 from hankpdf.cli.warning_codes import emit as _warn
 from hankpdf.cli.warning_codes import emit_error as _warn_error
@@ -67,6 +70,7 @@ from hankpdf.engine.chunking import (
 )
 from hankpdf.engine.image_export import _MAX_IMAGE_DPI_LIB, iter_pages_as_images
 from hankpdf.engine.subset_resources import Prover
+from hankpdf.exceptions import EnvironmentError as HankEnvironmentError
 from hankpdf.sandbox.prover import subset_prover
 from hankpdf.utils.atomic import PARTIAL_SUFFIX, _atomic_write_bytes, _fsync_dir
 from hankpdf.utils.log import redact_filename
@@ -256,6 +260,7 @@ EXIT_HOST_RESOURCE = 19
 EXIT_VERIFIER_FAIL = 20
 EXIT_ENGINE_ERROR = 30
 EXIT_USAGE = 40
+EXIT_DOCTOR_FAILED = 41
 
 # What a valid value of an option is, by the type function of the option.
 # A usage error names this text, never the value that the user typed.
@@ -942,7 +947,7 @@ def _build_options(args: argparse.Namespace, env_password: str | None = None) ->
     )
 
 
-def _doctor_report() -> str:
+def _doctor_report(report: EnvironmentReport | None = None) -> str:
     """Render the ``--doctor`` diagnostic report.
 
     Uses :func:`hankpdf._environment.get_environment_report` as the single
@@ -955,10 +960,10 @@ def _doctor_report() -> str:
     import platform
 
     from hankpdf._binaries import find_binary
-    from hankpdf._environment import get_environment_report
     from hankpdf._version import build_info, version_line
 
-    report = get_environment_report(probe_mozjpeg=True)
+    if report is None:
+        report = get_environment_report(probe_mozjpeg=True)
     lines = [
         version_line(),
         f"platform {platform.platform()}",
@@ -996,7 +1001,7 @@ def _doctor_report() -> str:
     lines.append(_fmt("jbig2enc", "jbig2", report.jbig2enc))
     lines.append(
         f"  {'JPEG2000':12s} "
-        + (report.openjpeg_via_pillow or "UNAVAILABLE — bg_codec=jpeg2000 will fall back to JPEG")
+        + (report.openjpeg_via_pillow or "UNAVAILABLE (required for compression)")
     )
     if report.mozjpeg is not None:
         lines.append(f"  {'mozjpeg':12s} {report.mozjpeg}  ({report.mozjpeg_path})")
@@ -1172,6 +1177,13 @@ def _output_write_failed(
 # of the CLI (compress, image export, the split) maps an engine error here,
 # so an error class has one code and one exit code everywhere (SPEC 2.2).
 _ENGINE_ERRORS: tuple[tuple[type[CompressError], CliErrorCode, int, str, bool], ...] = (
+    (
+        HankEnvironmentError,
+        "E-ENV-MISSING",
+        EXIT_ENV_MISSING,
+        "native dependency check failed",
+        True,
+    ),
     (EncryptedPDFError, "E-INPUT-ENCRYPTED", EXIT_ENCRYPTED, "encrypted without password", True),
     (
         CertifiedSignatureError,
@@ -1346,8 +1358,8 @@ def _refuse_if_derived_is_input(
     that was the input, the run overwrote it. ``derived`` holds every path
     the run writes that the user did not type (chunks, image pages, an
     extension-normalised image, the sidecar). The ``.partial`` sibling of
-    each written path is checked too, because the atomic write opens it with
-    O_TRUNC. ``explicit`` is the ``-o`` path when the run writes it: only its
+    each written path is checked too, because the writer reserves this name
+    for the output. ``explicit`` is the ``-o`` path when the run writes it: only its
     ``.partial`` sibling is checked. An explicit ``-o`` equal to the input is
     the user's choice, and the atomic write replaces the input only with a
     complete output.
@@ -1540,6 +1552,50 @@ def _written_file(path: Path, data: bytes, pages: tuple[int, ...]) -> _ChunkFile
     )
 
 
+class _SplitTermination:
+    """Finish accounting for a published chunk before handling SIGTERM."""
+
+    def __init__(self) -> None:
+        self.publishing = False
+        self.requested = False
+
+    def terminate(self, signum: int, _frame: object) -> None:
+        if not self.requested:
+            self.requested = True
+            if not self.publishing:
+                raise SystemExit(128 + signum)
+
+    @contextlib.contextmanager
+    def publication(self) -> Iterator[None]:
+        self.publishing = True
+        try:
+            yield
+        finally:
+            self.publishing = False
+            if self.requested:
+                raise SystemExit(128 + signal.SIGTERM)
+
+
+@contextlib.contextmanager
+def _finish_split_on_termination() -> Iterator[_SplitTermination]:
+    """Unwind the CLI writer before the default POSIX termination action."""
+    termination = _SplitTermination()
+    if (
+        os.name != "posix"
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL
+    ):
+        yield termination
+        return
+    previous = signal.signal(signal.SIGTERM, termination.terminate)
+    try:
+        yield termination
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if termination.requested:
+            signal.raise_signal(signal.SIGTERM)
+
+
 class _ChunkWriter:
     """Write the chunks of :func:`iter_chunks` one at a time.
 
@@ -1563,11 +1619,20 @@ class _ChunkWriter:
     the count is not known and the staged chunks are removed.
     """
 
-    def __init__(self, output: Path, label: str | Path | None, *, staged: bool) -> None:
+    def __init__(
+        self,
+        output: Path,
+        label: str | Path | None,
+        *,
+        staged: bool,
+        termination: _SplitTermination | None = None,
+    ) -> None:
+        self.termination = termination or _SplitTermination()
         self.output = output
         self.label = label
         self.prefix = _line_prefix(label)
         self.files: list[_ChunkFile] = []
+        self.published = 0
         # The strip codes and page flags of each chunk, without its bytes.
         self.meta: list[Chunk] = []
         self.stage_dir: Path | None = None
@@ -1579,7 +1644,17 @@ class _ChunkWriter:
     def cleanup(self) -> None:
         """Remove the staging directory and every chunk that is still in it."""
         if self.stage_dir is not None:
-            shutil.rmtree(self.stage_dir, ignore_errors=True)
+            try:
+                shutil.rmtree(self.stage_dir)
+            except OSError as exc:
+                print(
+                    _warn(
+                        "W-CHUNK-CLEANUP-FAILED",
+                        f"staged files may remain in the output directory ({_os_error_cause(exc)})",
+                        input_name=self.label,
+                    ),
+                    file=sys.stderr,
+                )
             self.stage_dir = None
 
     def run(self, pending: list[Chunk], stream: Iterator[Chunk], n_pages: int) -> int | None:
@@ -1600,29 +1675,24 @@ class _ChunkWriter:
                 # A chunk holds a page: more chunks than pages is a split bug.
                 return self._split_failed(RuntimeError("the split gave more chunks than pages"))
             target = self._target(number)
+            written = _ChunkFile(
+                target,
+                len(chunk.data),
+                chunk.over_cap,
+                hashlib.sha256(chunk.data).hexdigest(),
+                tuple(i + 1 for i in chunk.pages),
+            )
+            meta = dataclasses.replace(chunk, data=b"")
             try:
-                _atomic_write_bytes(target, chunk.data)
+                with self.termination.publication():
+                    _atomic_write_bytes(target, chunk.data)
+                    self.files.append(written)
+                    self.meta.append(meta)
+                    if self.stage_dir is None:
+                        self.published = number
             except OSError as exc:
                 del chunk
-                return self._write_failed(exc, number, stream)
-            self.files.append(
-                _ChunkFile(
-                    target,
-                    len(chunk.data),
-                    chunk.over_cap,
-                    hashlib.sha256(chunk.data).hexdigest(),
-                    tuple(i + 1 for i in chunk.pages),
-                )
-            )
-            self.meta.append(
-                Chunk(
-                    data=b"",
-                    pages=chunk.pages,
-                    strips=chunk.strips,
-                    over_cap=chunk.over_cap,
-                    pages_kept_whole=chunk.pages_kept_whole,
-                )
-            )
+                return self._write_failed(exc, number, stream, len(pending))
             # Drop the chunk before the split builds the next one.
             chunk = None
         return self._publish(len(self.files))
@@ -1640,13 +1710,15 @@ class _ChunkWriter:
         for number, written in enumerate(self.files, start=1):
             final = _chunk_path(self.output, number, pad)
             try:
-                written.path.replace(final)
+                with self.termination.publication():
+                    written.path.replace(final)
+                    written.path = final
+                    self.published = number
             except OSError as exc:
                 rc = _output_write_failed(exc, final, self.label, done=number - 1, total=count)
                 del self.files[number - 1 :]
                 self._list_written()
                 return rc
-            written.path = final
         _fsync_dir(self.output.parent)
         return None
 
@@ -1658,7 +1730,9 @@ class _ChunkWriter:
                 file=sys.stderr,
             )
 
-    def _write_failed(self, exc: OSError, number: int, stream: Iterator[Chunk]) -> int:
+    def _write_failed(
+        self, exc: OSError, number: int, stream: Iterator[Chunk], prefetched: int
+    ) -> int:
         """Report a failed write of chunk ``number``; the chunks before it stay."""
         done = number - 1
         if self.stage_dir is None:
@@ -1668,7 +1742,7 @@ class _ChunkWriter:
             self._list_written()
             return rc
         # Staged: count the chunks that remain to know the padding of the names.
-        remaining = 0
+        remaining = prefetched
         try:
             for _ in stream:
                 remaining += 1
@@ -1677,7 +1751,7 @@ class _ChunkWriter:
                 exc, self.output, self.label, done=0, what=f"chunk {number} of the output file"
             )
             print(
-                f"{self.prefix} removed the {done} chunk files written before the failure: "
+                f"{self.prefix} cannot publish the {done} staged chunk files: "
                 "the chunk count, and so their names, is not known",
                 file=sys.stderr,
             )
@@ -1697,8 +1771,8 @@ class _ChunkWriter:
             message = f"the split into chunks failed after {len(self.files)} chunk files: {cause}"
         else:
             message = (
-                f"the split into chunks failed: {cause}. The CLI removed the "
-                f"{len(self.files)} chunk files that it wrote, because the chunk "
+                f"the split into chunks failed: {cause}. The CLI cannot publish the "
+                f"{len(self.files)} staged files, because the chunk "
                 "count, and so their names, is not known"
             )
         print(_warn_error("E-ENGINE-ERROR", message, input_name=self.label), file=sys.stderr)
@@ -1842,11 +1916,12 @@ def _write_chunks(
     label: str | Path | None,
     *,
     started: float,
+    source_decrypted: bool,
 ) -> tuple[int | None, _WriteOutcome | None]:
     """Split ``output_bytes`` for --max-output-mb and write each chunk as the split gives it.
 
     The caller calls this only when ``output_bytes`` is over the cap and is
-    not a signed passthrough. ``started`` (``time.monotonic()`` at the start
+    eligible for splitting under the signature policy. ``started`` (``time.monotonic()`` at the start
     of the run) bounds the proofs of the chunks (:func:`_chunk_prover`).
 
     Returns (exit code, None) when the run stops, else (None, the outcome:
@@ -1866,7 +1941,9 @@ def _write_chunks(
     output: Path = args.output
     pending: list[Chunk] = []
     try:
-        source, decrypted = _split_source(output_bytes, options.password)
+        source, decrypted = _split_source(
+            output_bytes, None if source_decrypted else options.password
+        )
         n_pages = _page_count(source)
         stream = iter_chunks(
             source,
@@ -1919,18 +1996,28 @@ def _write_chunks(
     if clash is not None:
         return clash, None
 
-    try:
-        writer = _ChunkWriter(output, label, staged=_chunk_pad(n_pages) > _CHUNK_PAD_MIN)
-    except OSError as exc:
-        return _output_write_failed(exc, output, label, what="the staging directory of"), None
-    try:
-        rc = writer.run(pending, stream, n_pages)
-    finally:
-        writer.cleanup()
+    decryption_warnings: tuple[str, ...] = ()
+    with _finish_split_on_termination() as termination:
+        try:
+            writer = _ChunkWriter(
+                output, label, staged=_chunk_pad(n_pages) > _CHUNK_PAD_MIN, termination=termination
+            )
+        except OSError as exc:
+            return _output_write_failed(exc, output, label, what="the staging directory of"), None
+        try:
+            rc = writer.run(pending, stream, n_pages)
+        finally:
+            writer.cleanup()
+            # A failure or interruption can leave complete files behind.
+            # Warn only about the files that reached their final names.
+            if writer.published:
+                decryption_warnings = _decrypted_warning(
+                    decrypted=decrypted or source_decrypted, label=label
+                )
+                _print_split_warnings(writer.meta[: writer.published], label)
     if rc is not None:
         return rc, None
     count = len(writer.files)
-    _print_split_warnings(writer.meta, label)
     # (chunk number, path): the number names a chunk without its file name,
     # which stderr shows only redacted.
     oversize = [(i, f.path) for i, f in enumerate(writer.files, start=1) if f.over_cap]
@@ -1957,7 +2044,7 @@ def _write_chunks(
     return None, _WriteOutcome(
         list(writer.files),
         split=True,
-        warnings=(*warnings, *_decrypted_warning(decrypted=decrypted, label=label)),
+        warnings=(*warnings, *decryption_warnings),
         strips=_sum_strips(writer.meta),
     )
 
@@ -1972,9 +2059,8 @@ def _decrypted_warning(*, decrypted: bool, label: str | Path | None) -> tuple[st
     print(
         _warn(
             "W-OUTPUT-NOT-ENCRYPTED",
-            "the output is encrypted, and its chunks are not: a chunk is a new "
-            "document, and it has no password and every permission (report warning "
-            "output-not-encrypted)",
+            "the input was encrypted. The output files have no password or permission restrictions "
+            "(report warning output-not-encrypted).",
             input_name=label,
         ),
         file=sys.stderr,
@@ -2021,7 +2107,7 @@ def _write_pdf_files(
     The rule of --max-output-mb:
 
     - No cap, or an output at or below the cap: ``-o`` gets the output.
-    - A signed passthrough (``signature_state`` ``passthrough-preserved``)
+    - An explicit --preserve-signatures passthrough
       is never split: the output is the signed input byte for byte, and a
       chunk would lose the signature. Over the cap it is written whole, with
       W-SINGLE-CHUNK-OVERSIZE and the report warning chunks-over-cap-1.
@@ -2039,7 +2125,7 @@ def _write_pdf_files(
     n_pages = report.pages
     if args.max_output_mb is None or len(output_bytes) <= int(args.max_output_mb * 1024 * 1024):
         rc, outcome = _write_whole(args, output_bytes, n_pages, label)
-    elif report.signature_state == "passthrough-preserved":
+    elif "passthrough-signed" in report.warnings:
         rc, outcome = _write_whole(
             args,
             output_bytes,
@@ -2051,9 +2137,18 @@ def _write_pdf_files(
             ),
         )
     else:
-        rc, outcome = _write_chunks(args, options, output_bytes, label, started=started)
+        rc, outcome = _write_chunks(
+            args,
+            options,
+            output_bytes,
+            label,
+            started=started,
+            source_decrypted="output-not-encrypted" in report.warnings,
+        )
     if outcome is None:
         return rc, None
+    if "output-not-encrypted" in report.warnings and "output-not-encrypted" not in outcome.warnings:
+        _decrypted_warning(decrypted=True, label=label)
     _report_stale_files(
         check, [f.path for f in outcome.files], wrote_split=outcome.split, label=label
     )
@@ -2085,6 +2180,16 @@ def _report_for_files(report: CompressReport, outcome: _WriteOutcome) -> Compres
     for code in outcome.warnings:
         if code not in warnings:
             warnings = (*warnings, code)
+    if report.signature_state == "passthrough-preserved" and sha != report.output_sha256:
+        # A size gate kept the signed input, then an explicitly permitted
+        # split rewrote it. A --preserve-signatures output never gets here.
+        certified = "certified-signature-preserved" in warnings
+        warnings = tuple(w for w in warnings if w != "certified-signature-preserved")
+        report = dataclasses.replace(
+            report,
+            signature_invalidated=True,
+            signature_state="certified-invalidated-allowed" if certified else "invalidated-allowed",
+        )
     return dataclasses.replace(
         report,
         warnings=warnings,
@@ -2493,9 +2598,12 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
         return EXIT_OK
 
     if args.doctor:
-        stdout_exc = _write_stdout(_doctor_report() + "\n")
+        environment = get_environment_report(probe_mozjpeg=True)
+        stdout_exc = _write_stdout(_doctor_report(environment) + "\n")
         if stdout_exc is not None:
             return _output_write_failed(stdout_exc, None, None, what="the environment report")
+        if any(_is_blocking_failure(f) for f in environment.failures):
+            return EXIT_DOCTOR_FAILED
         return EXIT_OK
 
     if args.input is None or args.output is None:
@@ -2525,12 +2633,11 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
     # The check is cached process-wide; cost is one round of subprocess
     # --version probes on the first call.
     from hankpdf._environment import assert_environment_ready
-    from hankpdf.exceptions import EnvironmentError as _HankpdfEnvironmentError
 
     try:
         # jpeg_encoder="pillow" never looks for cjpeg, so the check does not either.
         assert_environment_ready(probe_mozjpeg=args.jpeg_encoder == "auto")
-    except _HankpdfEnvironmentError as e:
+    except HankEnvironmentError as e:
         # Multi-line install hint follows the bracketed tag for grep-ability.
         print(
             _refuse("E-ENV-MISSING", "native dependency check failed", input_name=None),
@@ -2541,9 +2648,10 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
 
     # Read input: one bounded read for every input (stdin, a file, a FIFO).
     limit_bytes = int(args.max_input_mb * 1024 * 1024)
+    input_bytes: bytes | None
     if str(args.input) == "-":
-        stdin_bytes = _read_stdin_capped(limit_bytes)
-        if len(stdin_bytes) > limit_bytes:
+        input_bytes = _read_stdin_capped(limit_bytes)
+        if len(input_bytes) > limit_bytes:
             print(
                 _refuse(
                     "E-INPUT-OVERSIZE",
@@ -2555,13 +2663,12 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                 file=sys.stderr,
             )
             return EXIT_OVERSIZE
-        input_bytes = stdin_bytes
     else:
         try:
-            file_bytes, over_size = _read_file_capped(args.input, limit_bytes)
+            input_bytes, over_size = _read_file_capped(args.input, limit_bytes)
         except OSError as exc:
             return _input_read_failed(exc, args.input)
-        if file_bytes is None:
+        if input_bytes is None:
             if over_size is not None and over_size >= 0:
                 reason = (
                     f"input is {over_size / (1024 * 1024):.1f} MB, exceeds "
@@ -2579,7 +2686,6 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                 file=sys.stderr,
             )
             return EXIT_OVERSIZE
-        input_bytes = file_bytes
 
     # Resolve the log-label once so every stderr line this run emits
     # carries the same redacted filename prefix (per THREAT_MODEL.md §5).
@@ -2724,6 +2830,7 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                 _bar.write(
                     f"  ⚠ page {event.current}/{event.total} "
                     f"({event.strategy}, {byte_str} {ratio_str}): verifier FAIL",
+                    file=sys.stderr,
                 )
         elif event.phase == "merge_start":
             if _bar is not None:

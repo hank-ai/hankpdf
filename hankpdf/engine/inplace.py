@@ -429,14 +429,42 @@ class InplacePageResult:
 
     def bytes_saved(self) -> int:
         """Return the bytes saved on this page, each source image counted once."""
-        seen: set[str] = set()
-        total = 0
-        for update in self.updates:
-            if update.decision != "replace" or update.source_digest in seen:
-                continue
-            seen.add(update.source_digest)
-            total += update.bytes_saved
-        return total
+        # Both placement and resource walks emit one record per source
+        # object. Distinct objects can hold identical bytes.
+        return sum(update.bytes_saved for update in self.updates)
+
+
+def meets_exclusive_ratio(
+    page_bytes: int, shared_image_bytes: int, saved: int, min_ratio: float
+) -> bool:
+    """Can this page meet the requested ratio from its private streams alone?
+
+    The worker knows the total saving. A shared image can save at most
+    its full length. Exclude those lengths to get a lower bound on the
+    private saving. Shared fonts and other resources save no image bytes.
+    """
+    exclusive_saved = max(0, saved - shared_image_bytes)
+    return (
+        min_ratio > 1.0
+        and page_bytes > 0
+        and page_bytes - exclusive_saved <= page_bytes / min_ratio
+    )
+
+
+def intern_edits(
+    updates: tuple[ImageUpdate, ...], cache: dict[StreamEdit, StreamEdit]
+) -> tuple[ImageUpdate, ...]:
+    """Share identical encoded image and mask edits until the document vote."""
+    return tuple(
+        replace(
+            update,
+            image=cache.setdefault(update.image, update.image) if update.image else None,
+            smask=cache.setdefault(update.smask, update.smask) if update.smask else None,
+        )
+        if update.decision == "replace"
+        else update
+        for update in updates
+    )
 
 
 @dataclass
@@ -446,6 +474,9 @@ class InplaceStats:
     images_replaced: int = 0
     bytes_saved: int = 0
     skip_reasons: Counter[str] = field(default_factory=Counter)
+    # Compare the edits applied at assembly with each worker's proposal.
+    applied_by_page: Counter[int] = field(default_factory=Counter)
+    substituted: set[int] = field(default_factory=set)
 
 
 def settings_from_options(options: CompressOptions, *, chroma_subsampling: int) -> InplaceSettings:
@@ -3219,8 +3250,7 @@ def _with_path(update: ImageUpdate, path: tuple[str, ...]) -> ImageUpdate:
 @dataclass
 class _Target:
     obj: pikepdf.Stream
-    updates: list[ImageUpdate]
-    pages: set[int] = field(default_factory=set)
+    updates: list[tuple[int, ImageUpdate]]
 
 
 class _SourceDigests:
@@ -3292,8 +3322,7 @@ def _collect_targets(
                 out.skip_reasons[KEEP_SOURCE_MISMATCH] += 1
                 continue
             target = targets.setdefault(obj.objgen, _Target(obj=obj, updates=[]))
-            target.updates.append(update)
-            target.pages.add(index)
+            target.updates.append((index, update))
     return targets
 
 
@@ -3468,14 +3497,14 @@ def apply_image_updates(
     smask_users, attached_ids = _mask_links(targets, deadline)
     for og, target in targets.items():
         _check_update_deadline(deadline)
-        keeps = [u for u in target.updates if u.decision == "keep"]
+        keeps = [u for _, u in target.updates if u.decision == "keep"]
         if keeps:
             out.skip_reasons[keeps[0].reason] += 1
             continue
         if og in attached_ids:
             out.skip_reasons[KEEP_USED_AS_MASK] += 1
             continue
-        chosen = max(target.updates, key=lambda u: u.pixels)
+        _, chosen = max(target.updates, key=lambda pair: pair[1].pixels)
         smask = target.obj.get("/SMask")
         if chosen.smask is not None:
             if not isinstance(smask, pikepdf.Stream) or smask_users[smask.objgen] > 1:
@@ -3488,6 +3517,10 @@ def apply_image_updates(
             apply_stream_edit(smask, chosen.smask)
         if chosen.image is not None:
             apply_stream_edit(target.obj, chosen.image)
+        for index, proposal in target.updates:
+            out.applied_by_page[index] += 1
+            if proposal.image != chosen.image or proposal.smask != chosen.smask:
+                out.substituted.add(index)
         out.images_replaced += 1
         out.bytes_saved += chosen.bytes_saved
     return out

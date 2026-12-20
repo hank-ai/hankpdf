@@ -412,6 +412,7 @@ def save_pdf(
     pdf: pikepdf.Pdf,
     *,
     object_streams: bool = False,
+    preserve_image_bytes: bool = False,
     flate_level: FlateLevel | None = None,
     recompress_budget_bytes: int | None = None,
     deadline: float | None = None,
@@ -436,7 +437,11 @@ def save_pdf(
     # compress_streams only when qpdf provably decodes no reachable stream
     # (the table of the module docstring).
     chains = 0
+    raw_image = False
     for obj in reachable_streams(pdf):
+        # Worker edits identify source streams by their exact raw bytes.
+        if preserve_image_bytes and obj.get("/Subtype") == "/Image" and not obj.get("/Filter"):
+            raw_image = True
         _repair_crypt_parms(obj)
         if not compress_safe(obj):
             chains += 1
@@ -456,7 +461,7 @@ def save_pdf(
                 else pikepdf.ObjectStreamMode.preserve
             ),
             stream_decode_level=pikepdf.StreamDecodeLevel.none,
-            compress_streams=chains == 0,
+            compress_streams=chains == 0 and not raw_image,
             recompress_flate=False,
             fix_metadata_version=False,
         )

@@ -130,7 +130,7 @@ hankpdf --doctor
 
 The diagnostic prints Python, HankPDF, engine and native dependency versions. For a source checkout it identifies libqpdf inside pikepdf. Exit 0 means the environment checks passed, including libqpdf ≥ 11.6.3, OpenJPEG ≥ 2.5.4 and the Pillow pixel limit. See `docs/ARCHITECTURE.md` §3.
 
-If anything is missing or out of date, `--doctor` exits 41 with a specific remediation message per missing item.
+If a required dependency fails its check, `--doctor` reports the failure and exits 41. A missing optional encoder does not change the exit code.
 
 ## Upgrading
 

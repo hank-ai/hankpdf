@@ -1201,6 +1201,7 @@ class _WorkerInput:
     # output whatever this page becomes. None = unknown (the parent's walk
     # ran out of budget or failed). Default 0: the slice rule.
     shared_bytes: int | None = 0
+    shared_image_bytes: int = 0
     # The memory cap of this run, in bytes. Before each page raster the job
     # compares the model of _estimate_page_need_bytes with it and does not
     # make a raster that is over it (_raster_fits). 0 = no guard: the
@@ -1398,6 +1399,19 @@ def _run_build_info(options: CompressOptions) -> BuildInfo:
     return info if version is None else dataclasses.replace(info, mozjpeg_version=version)
 
 
+def _signature_state(
+    tri: TriageReport, *, rewritten: bool
+) -> Literal[
+    "none", "passthrough-preserved", "invalidated-allowed", "certified-invalidated-allowed"
+]:
+    """Report what happened to an input that passed the signature policy."""
+    if not (tri.is_signed or tri.is_certified_signature):
+        return "none"
+    if not rewritten:
+        return "passthrough-preserved"
+    return "certified-invalidated-allowed" if tri.is_certified_signature else "invalidated-allowed"
+
+
 def _build_passthrough_report(
     input_data: bytes,
     pages: int,
@@ -1406,12 +1420,7 @@ def _build_passthrough_report(
     warning_code: str,
     *,
     correlation_id: str | None = None,
-    signature_state: Literal[
-        "none",
-        "passthrough-preserved",
-        "invalidated-allowed",
-        "certified-invalidated-allowed",
-    ] = "none",
+    tri: TriageReport,
     output_data: bytes | None = None,
     strips: tuple[str, ...] = (),
     extra_warnings: tuple[str, ...] = (),
@@ -1419,7 +1428,7 @@ def _build_passthrough_report(
     worker_memory_cap_bytes: int = 0,
     worker_peak_rss_max_bytes: int = 0,
 ) -> CompressReport:
-    """Construct a CompressReport for a passthrough return (input unchanged).
+    """Report a size or signature gate, including an optional page selection.
 
     ``output_data`` is the verbatim page subset when the caller selected
     pages: the report then gives its size and SHA-256, ``strips`` its strip
@@ -1429,12 +1438,8 @@ def _build_passthrough_report(
     the page jobs ran (the min_ratio floor): the report still says where
     the page jobs ran and under which cap (_run_location_warnings).
 
-    Used by :func:`compress` when one of the ``CompressOptions`` thresholds
-    (min_input_mb, min_ratio) short-circuits the pipeline — the output
-    equals the input, verifier is marked "skipped" (nothing to compare),
-    and a kebab-case warning code names the specific gate that tripped.
-    Also used for the signed-PDF preserve-signatures path
-    (``signature_state='passthrough-preserved'``).
+    A size gate skips verification. A whole-file passthrough preserves
+    signed bytes. A subset rewrites the input under the signature policy.
 
     Delegates to ``_VerifierAggregator().skipped_result()`` so there's a
     single source of truth for the fail-closed sentinel policy. Without
@@ -1452,7 +1457,10 @@ def _build_passthrough_report(
 
     sha = hashlib.sha256(input_data).hexdigest()
     out_data = input_data if output_data is None else output_data
+    signature_state = _signature_state(tri, rewritten=output_data is not None)
     warnings: tuple[str, ...] = (warning_code,)
+    if output_data is None and tri.is_certified_signature:
+        warnings = (*warnings, "certified-signature-preserved")
     if output_data is not None:
         warnings = (warning_code, "passthrough-page-subset", *extra_warnings)
     return CompressReport(
@@ -1475,7 +1483,8 @@ def _build_passthrough_report(
         build_info=resolve_build_info(),
         correlation_id=correlation_id if correlation_id is not None else _new_correlation_id(),
         signature_state=signature_state,
-        signature_invalidated=False,
+        signature_invalidated=signature_state
+        in ("invalidated-allowed", "certified-invalidated-allowed"),
         worker_memory_cap_bytes=worker_memory_cap_bytes,
         worker_peak_rss_max_bytes=worker_peak_rss_max_bytes,
     )
@@ -1502,6 +1511,7 @@ _PROTECTION_CODES: Final[tuple[str, ...]] = (
     "W-CAPS-UNAVAILABLE",
     "W-CAPS-FAILED",
     "watchdog-sample-errors-N",
+    "workers-reduced-for-memory-N-to-N",
     "W-WATCHDOG-DIED",
 )
 
@@ -1766,6 +1776,13 @@ def _source_has_no_annotations(page_pdf: bytes) -> bool:
     except (PdfiumError, IndexError):
         # The verifier already has the rendered image and can read it directly.
         return False
+
+
+def _verify_assembled_page(winput: _WorkerInput, page_pdf: bytes) -> tuple[Any, list[str]]:
+    """Score the replacement that survived the document vote on this page."""
+    warnings = list(_WORKER_BOOT_WARNINGS)
+    verdict = _verify_inplace_page(winput, page_pdf, warnings, _SourceOCR())
+    return verdict, warnings
 
 
 def _verify_inplace_page(
@@ -2238,11 +2255,7 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
     if inplace_enabled and (_page_plan.has_visible_marks or _page_plan.incomplete_causes):
         # Without a minimum savings request, preserve visible marks directly.
         # Fast mode can weigh two candidates only when it knows the shared cost.
-        if (
-            options.mode != "fast"
-            or winput.shared_bytes is None
-            or (_page_plan.has_visible_marks and options.min_ratio <= 1.0)
-        ):
+        if options.mode != "fast" or winput.shared_bytes is None or options.min_ratio <= 1.0:
             if _page_plan.incomplete_causes:
                 warnings.append(f"page-{i + 1}-geometry-scan-incomplete-no-downsampling")
             return _inplace_page_result(
@@ -2808,7 +2821,7 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
     # route, or the small-print rule), the in-place page also wins when it
     # is up to ONE_IMAGE_PAGE_ALLOWANCE larger: it re-encodes the source
     # pixels once, while the MRC route resamples them through a render.
-    from hankpdf.engine.inplace import ONE_IMAGE_PAGE_ALLOWANCE
+    from hankpdf.engine.inplace import ONE_IMAGE_PAGE_ALLOWANCE, meets_exclusive_ratio
 
     _fallback_warnings = (
         [
@@ -2892,9 +2905,9 @@ def _process_single_page(winput: _WorkerInput) -> _PageResult:  # noqa: PLR0911 
         # requested ratio on its exclusive bytes. The whole-file floor still
         # measures the serialized result, including shared streams.
         _native_meets_ratio = (
-            _page_plan.has_visible_marks
-            and options.min_ratio > 1.0
-            and _kept_cost <= keep_bytes / options.min_ratio
+            _page_plan.has_visible_marks or bool(_page_plan.incomplete_causes)
+        ) and meets_exclusive_ratio(
+            keep_bytes, winput.shared_image_bytes, _saved, options.min_ratio
         )
         if (_native_meets_ratio or _kept_cost <= _allowance * out_bytes) and (
             _saved > 0 or keep_bytes < out_bytes
@@ -3168,8 +3181,8 @@ def _probe_reads(
 ) -> TriageReport:
     """Triage, then (for compress(), ``options`` set) the reads before the page jobs.
 
-    The same functions and the same order as compress(): the page
-    selection, the input-policy gate with the page-axis walk, the check of
+    The same functions and the same order as compress(): the input-policy
+    gate with the page-axis walk, the page selection, the check of
     a signed selection, the min_input_mb passthrough, and _read_pages. Each
     error goes on as it is: the calling process would raise the same error
     at the same step, and it does nothing after a probe that raised. The
@@ -3184,8 +3197,8 @@ def _probe_reads(
     tri = _triage(input_data, password=password, deadline=deadline)
     if options is None:
         return tri
-    selected = _select_pages(tri, only_pages)
     decision = _enforce_input_policy(tri, options, input_data)
+    selected = _select_pages(tri, only_pages)
     _check_signed_selection(decision, len(selected), tri.pages)
     if decision is PolicyDecision.PASSTHROUGH_PRESERVE_SIGNATURE or _below_min_input(
         options, input_data
@@ -3265,6 +3278,8 @@ def _probe_job(
     if not ok:
         raise _probe_failure(value) from None
     result: TriageReport = value
+    if _WORKER_BOOT_WARNINGS:
+        result = dataclasses.replace(result, notes=(*result.notes, *_WORKER_BOOT_WARNINGS))
     return result
 
 
@@ -3386,7 +3401,7 @@ def _probe_document(
             raise CompressError(msg) from None
         msg = f"the structure probe of the input stopped (exit code {codes}); {where}"
         raise MaliciousPDFError(msg) from None
-    return tri, None
+    return tri, _CAP_OFF_CODE if mem_cap == 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -3904,7 +3919,7 @@ def _run_pages_in_pool(
         }
         executor_cls = ProcessPoolExecutor
         label = f"process/{chosen_method}"
-        if mem_cap == 0:
+        if mem_cap == 0 and _CAP_OFF_CODE not in warnings_list:
             warnings_list.append(_CAP_OFF_CODE)
         if os.environ.get(_TEST_PAGE_HOOK_ENV, ""):
             warnings_list.append(_PAGE_HOOK_CODE)
@@ -4224,11 +4239,14 @@ def compress(
         only_pages=only_pages,
         deadline=deadline,
     )
-    _probe_warnings: tuple[str, ...] = () if _probe_code is None else (_probe_code,)
+    _probe_warnings = _run_location_warnings(tri.notes)
+    if _probe_code is not None:
+        _probe_warnings = (*_probe_warnings, _probe_code)
 
     # Validate + apply only_pages filter (0-indexed, sorted). Every read of
     # the document from here to the page jobs goes through the functions
     # that the probe ran (_probe_reads): the probe survived the same calls.
+    decision = _enforce_input_policy(tri, options, input_data)
     _selected_indices = _select_pages(tri, only_pages)
     # A selection that leaves pages out: no returned document may hold an
     # unselected page, so a passthrough returns the verbatim subset.
@@ -4289,7 +4307,6 @@ def compress(
         total=len(_selected_indices),
     )
 
-    decision = _enforce_input_policy(tri, options, input_data)
     _check_signed_selection(decision, len(_selected_indices), tri.pages)
     if decision is PolicyDecision.PASSTHROUGH_PRESERVE_SIGNATURE:
         # Signed input + preserve_signatures=True → return bytes verbatim
@@ -4302,7 +4319,7 @@ def compress(
             reason="passthrough-signed: preserve_signatures=True",
             warning_code="passthrough-signed",
             correlation_id=correlation_id,
-            signature_state="passthrough-preserved",
+            tri=tri,
             run_warnings=_probe_warnings,
         )
     _check_total_timeout("triage")
@@ -4325,6 +4342,7 @@ def compress(
                 wall_ms=wall_ms,
                 reason=reason,
                 warning_code="passthrough-min-input-mb",
+                tri=tri,
                 correlation_id=correlation_id,
                 output_data=subset_data,
                 strips=subset_strips,
@@ -4337,6 +4355,7 @@ def compress(
             wall_ms=wall_ms,
             reason=reason,
             warning_code="passthrough-min-input-mb",
+            tri=tri,
             correlation_id=correlation_id,
             run_warnings=_probe_warnings,
         )
@@ -4424,7 +4443,13 @@ def compress(
         "mixed_and_pictures": 0,
     }
     # In-place path settings, resolved once for every worker.
-    from hankpdf.engine.inplace import DOCUMENT_RECORD_MAX, InplaceStats, settings_from_options
+    from hankpdf.engine.inplace import (
+        DOCUMENT_RECORD_MAX,
+        InplaceStats,
+        StreamEdit,
+        intern_edits,
+        settings_from_options,
+    )
 
     inplace_settings = settings_from_options(options, chroma_subsampling=_CHROMA_TO_PIL[bg_chroma])
     # Image records of the in-place and verbatim pages, by source index.
@@ -4461,11 +4486,18 @@ def compress(
     _verbatim_pages: set[int] = set()
 
     _worker_wall_ms_total: list[int] = []
+    _edit_cache: dict[StreamEdit, StreamEdit] = {}
+    _proposals: dict[int, int] = {}
+    _verdicts: dict[int, Any] = {}
 
     def _merge_result(pos: int, result: _PageResult) -> None:
         """Accumulate a worker result into parent state + emit page_done."""
         _done_pages.add(result.page_index)
         _strategy_by_index[result.page_index] = result.strategy_name
+        if result.strategy_name == "in_place":
+            _proposals[result.page_index] = sum(
+                u.decision == "replace" for u in result.image_updates
+            )
         if result.image_updates:
             # The parent holds at most DOCUMENT_RECORD_MAX records. A page
             # past it keeps no records: it then votes for no change, and
@@ -4474,7 +4506,9 @@ def compress(
                 _records_dropped.add(result.page_index)
             else:
                 _records_held[0] += len(result.image_updates)
-                image_updates_by_index[result.page_index] = result.image_updates
+                image_updates_by_index[result.page_index] = intern_edits(
+                    result.image_updates, _edit_cache
+                )
         if result.ocr_overlay is not None:
             _cost = result.ocr_overlay.payload_bytes
             if _overlay_bytes_held[0] + _cost > OVERLAY_DOCUMENT_BYTES_MAX:
@@ -4490,10 +4524,11 @@ def compress(
             page_pdfs_by_index[result.page_index] = RecomposedPage(
                 composed_pdf=result.composed_bytes
             )
-        warnings_list.extend(result.per_page_warnings)
+        warnings_list.extend(w for w in result.per_page_warnings if w not in _probe_warnings)
         # 1-indexed: failing_pages, the drift error and the verifier-fail
         # warning name pages as the page-N- warning codes do.
-        verifier_agg.merge(result.page_index + 1, result.verdict)
+        if not options.skip_verify:
+            _verdicts[result.page_index] = result.verdict
         strategy_counts[result.strategy_name] += 1
         if result.background_divisor > 1:
             key = f"1/{result.background_divisor}"
@@ -4559,6 +4594,7 @@ def compress(
             mrc_worthy=_mrc_flags[i],
             inplace_settings=inplace_settings,
             shared_bytes=None if _shared_by_index is None else _shared_by_index.get(i, 0),
+            shared_image_bytes=0 if _page_reach is None else _page_reach.shared_image_bytes[i],
         )
 
     # Every page job runs in a worker process, under the worker memory cap,
@@ -4674,6 +4710,7 @@ def compress(
     if n_color_discarded > 0:
         warnings_list.append(f"force-monochrome-discarded-color-on-{n_color_discarded}-pages")
 
+    _edit_cache.clear()
     image_updates_by_index = _vote_on_shared_images(
         input_data,
         options=options,
@@ -4730,6 +4767,13 @@ def compress(
         ocr_overlays=ocr_overlays_by_index,
         overlay_stats=overlay_stats,
     )
+    # Assembly can refuse a record even after voting (a shared mask or
+    # a source mismatch). A page with no applied edit stayed verbatim.
+    for index in _proposals:
+        if not inplace_stats.applied_by_page[index] and index not in _verbatim_pages:
+            _verbatim_pages.add(index)
+            strategy_counts["in_place"] -= 1
+            strategy_counts["already_optimized"] += 1
     # --ocr on kept pages: each page without its overlay is named with the reason.
     warnings_list.extend(
         f"page-{_i + 1}-ocr-text-not-added-page-kept-overlay-budget"
@@ -4790,6 +4834,7 @@ def compress(
         # One set of run fields for both branches: a passthrough after the
         # page jobs still says where they ran and under which cap.
         _run_fields: dict[str, Any] = {
+            "tri": tri,
             "correlation_id": correlation_id,
             "run_warnings": (*_run_location_warnings(warnings_list), *_ocr_dropped),
             "worker_memory_cap_bytes": _run_mem_cap,
@@ -4816,6 +4861,60 @@ def compress(
             warning_code="passthrough-ratio-floor",
             **_run_fields,
         )
+
+    if not options.skip_verify:
+        # A partial veto or a different shared resolution invalidates the
+        # worker score. Reopen only those pages, in output order, after the
+        # ratio gate. Fully vetoed pages have the unchanged verdict.
+        recheck = set(inplace_stats.substituted)
+        for i, count in _proposals.items():
+            if i in _verbatim_pages:
+                _verdicts[i] = _unchanged_verdict(options)
+            elif inplace_stats.applied_by_page[i] != count:
+                recheck.add(i)
+        if recheck:
+            from hankpdf.sandbox.job import run_capped_job
+
+            inline = _in_process or _THREAD_POOL_CODE in warnings_list
+            cap = (
+                _plan_workers_for_memory(1, _page_need, len(input_data), options)[1]
+                if inline
+                else _run_mem_cap
+            )
+            with (
+                pikepdf.open(io.BytesIO(input_data), password=options.password or "") as src,
+                PageSlicer(src) as slicer,
+                pikepdf.open(io.BytesIO(output_bytes)) as saved,
+                PageSlicer(saved) as output_slicer,
+            ):
+                for position, i in enumerate(_selected_indices):
+                    if i not in recheck:
+                        continue
+                    winput = make_input(i, cap)
+                    page_pdf = output_slicer.slice(position).data
+                    _check_total_timeout("final page verification")
+                    if inline:
+                        verdict, notes = _verify_assembled_page(winput, page_pdf)
+                    else:
+                        timeout, total_binds = _probe_timeout(options, deadline)
+                        try:
+                            verdict, notes = run_capped_job(
+                                _verify_assembled_page,
+                                winput,
+                                page_pdf,
+                                mem_cap_bytes=cap,
+                                timeout_seconds=timeout,
+                            )
+                        except PerPageTimeoutError:
+                            if total_binds:
+                                msg = "total_timeout_seconds ended during final page verification"
+                                raise TotalTimeoutError(msg) from None
+                            raise
+                    _check_total_timeout("final page verification")
+                    _verdicts[i] = verdict
+                    warnings_list.extend(note for note in notes if note not in warnings_list)
+        for i in _selected_indices:
+            verifier_agg.merge(i + 1, _verdicts[i])
 
     # --ocr on pages that kept their content: one job-wide count.
     _ocr_kept = sum(1 for w in warnings_list if "-ocr-text-not-added-page-kept-" in w)
@@ -4885,25 +4984,7 @@ def compress(
     if _verbatim_pages and len(_verbatim_pages) < tri.pages:
         warnings_list.append(f"pages-skipped-verbatim-{len(_verbatim_pages)}")
 
-    # Signature outcome — derived from triage + the opt-in flags. The
-    # passthrough-preserve case never reaches this codepath (it returns
-    # early upstream), so the only options here are the two
-    # invalidation paths or "no signature in the input at all".
-    _sig_state: Literal[
-        "none",
-        "passthrough-preserved",
-        "invalidated-allowed",
-        "certified-invalidated-allowed",
-    ]
-    if tri.is_certified_signature and options.allow_certified_invalidation:
-        _sig_state = "certified-invalidated-allowed"
-        _sig_invalidated = True
-    elif tri.is_signed and options.allow_signed_invalidation:
-        _sig_state = "invalidated-allowed"
-        _sig_invalidated = True
-    else:
-        _sig_state = "none"
-        _sig_invalidated = False
+    _sig_state = _signature_state(tri, rewritten=True)
 
     report = CompressReport(
         status=status,
@@ -4928,7 +5009,7 @@ def compress(
         build_info=_run_build_info(options),
         correlation_id=correlation_id if correlation_id is not None else _new_correlation_id(),
         signature_state=_sig_state,
-        signature_invalidated=_sig_invalidated,
+        signature_invalidated=_sig_state != "none",
         # Schema v5 observability — see SPEC.md §11. _run_mem_cap is the
         # cap actually applied (0 when caps disabled / an in-process run /
         # thread pool). _run_wd_state.peak_rss is the high-water mark

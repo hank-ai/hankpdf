@@ -45,7 +45,9 @@ def _save(pdf: pikepdf.Pdf) -> bytes:
     return buffer.getvalue()
 
 
-def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption() -> None:
+def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption(
+    monkeypatch,
+) -> None:
     rng = np.random.default_rng(12)
     texture = rng.integers(0, 256, size=(40, 60, 3), dtype=np.uint8)
     photo = Image.fromarray(texture).resize((1440, 960), Image.Resampling.BICUBIC)
@@ -54,7 +56,28 @@ def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_captio
         _place(pdf, shared, 360, caption=True)
         _place(pdf, shared, 72, caption=True)
         source = _save(pdf)
-    result, report = compress(source, CompressOptions(inplace_target_dpi=150, max_workers=1))
+    import dataclasses
+
+    import hankpdf
+
+    # Reject the thumbnail candidate. Its page must receive the score
+    # of the shared photo that was actually written.
+    checked = {}
+
+    def score(winput, output, warnings, source_ocr):
+        with pikepdf.open(io.BytesIO(output)) as pdf:
+            width = int(pdf.pages[0].Resources.XObject.Picture.Width)
+        checked.setdefault(winput.page_index, []).append(width)
+        return dataclasses.replace(hankpdf._unchanged_verdict(winput.options), passed=width == 750)
+
+    monkeypatch.setattr(hankpdf, "_verify_inplace_page", score)
+    result, report = compress(
+        source, CompressOptions(inplace_target_dpi=150, max_workers=1, skip_verify=False)
+    )
+    assert report.verifier.status == "pass"
+    assert checked[0] == [750]
+    assert checked[1][0] < 750
+    assert checked[1][-1] == 750
     assert report.images_replaced_in_place == 1
     assert len(result) < len(source)
     with pikepdf.open(io.BytesIO(result)) as output:
@@ -116,3 +139,57 @@ def test_sharing_a_scan_changes_whether_rebuilding_the_page_saves_bytes() -> Non
         assert one.objgen == two.objgen
         assert one.read_bytes() == scan.tobytes()
     assert text_and_pixels(result) == text_and_pixels(shared)
+
+
+def test_separate_image_objects_share_storage_but_count_both_savings() -> None:
+    from hankpdf.engine.inplace import ImageUpdate, InplacePageResult, StreamEdit, intern_edits
+
+    def update(name):
+        return ImageUpdate(
+            (name,),
+            "image",
+            "replace",
+            "indexed",
+            10,
+            100,
+            "same",
+            image=StreamEdit(bytes(range(20)), None),
+        )
+
+    cache = {}
+    first = intern_edits((update("A"),), cache)
+    second = intern_edits((update("B"),), cache)
+    assert first[0].image is second[0].image
+    assert InplacePageResult(first + second, ()).bytes_saved() == 160
+
+
+def test_unfiltered_photo_matches_source_at_assembly() -> None:
+    source = io.BytesIO()
+    with pikepdf.new() as pdf:
+        photo = _image(pdf, Image.new("RGB", (640, 480), "blue"), pikepdf.Name.DeviceRGB)
+        photo.write(photo.read_bytes())
+        _place(pdf, photo, 280, caption=True)
+        pdf.save(source, compress_streams=False)
+    _, report = compress(source.getvalue(), CompressOptions(min_ratio=0))
+    assert report.images_replaced_in_place == 1
+    assert "source-mismatch" not in report.image_skip_reasons
+
+
+def test_shared_photo_savings_do_not_count_toward_each_pages_ratio() -> None:
+    from hankpdf.engine.inplace import meets_exclusive_ratio
+    from hankpdf.engine.shared_bytes import page_reach
+
+    with pikepdf.new() as pdf:
+        image = _image(pdf, Image.new("RGB", (128, 128)), pikepdf.Name.DeviceRGB)
+        _place(pdf, image, 120, caption=True)
+        _place(pdf, image, 120, caption=True)
+        extra = pdf.make_stream(b"shared resource")
+        for page in pdf.pages:
+            page.Resources.Extra = extra
+        reach = page_reach(pdf, [0, 1])
+        assert reach is not None
+        size = len(image.read_raw_bytes())
+        assert reach.shared_image_bytes == {0: size, 1: size}
+        assert reach.shared_bytes[0] > size
+        assert not meets_exclusive_ratio(size, size, size // 2 + 1, 2)
+        assert meets_exclusive_ratio(100, size, size + 50, 2)
