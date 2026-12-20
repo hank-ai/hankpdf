@@ -121,7 +121,7 @@ step uv-sync uv sync --locked --dev
 step ruff-check uv run ruff check hankpdf tests
 step ruff-format uv run ruff format --check hankpdf tests
 tooling=(
-    scripts/bench_competitors.py scripts/bench_corpus.py scripts/bench_encoders.py
+    scripts/bench_competitors.py scripts/bench_corpus.py scripts/bench_encoders.py scripts/bench_fixed.py
     scripts/fetch_corpus.py scripts/measure_ratios.py scripts/run_capped.py
     scripts/make_variant_fixtures.py scripts/pdfjs_walk.py
     scripts/generate_corpus/make_compression_classes.py

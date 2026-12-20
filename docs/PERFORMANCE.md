@@ -26,6 +26,39 @@ PYTHON_CPU_COUNT=3 OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 \
     --out bench/
 ```
 
+### Compare one fixed output per document
+
+Save the fixture manifest before the run. Use that copy for both commands below.
+Use a new output directory for each revision. Keep the report and the manifest private.
+
+```sh
+uv run --frozen python scripts/bench_corpus.py --manifest "$MANIFEST" \
+  --label fixed --sample-pages 0 --out "$OUT" \
+  --competitors qpdf,ocrmypdf,ghostscript-ebook,ghostscript-screen
+uv run --frozen python -m scripts.bench_fixed "$OUT/fixed.json" --manifest "$MANIFEST"
+```
+
+The second command reads a trusted report from the same checkout.
+It checks each fixture ID, input SHA-256, byte count, page count and certification tag.
+It counts each distinct input once. It rejects conflicting repeats.
+It reports certified copies separately because their runs permit signature changes.
+
+The comparison uses only the selected mode for all four rivals.
+The `HEAD2HEAD` lines can use a different mode for each rival.
+`settings` distinguishes the default options from a worker override and other diagnostic settings.
+The full-page example above with three workers has a worker override.
+
+The smallest rival within 0.002 of both HankPDF similarity scores supplies the paired byte count.
+If HankPDF beats every rival at matched quality, use the smallest rival overall.
+A potential win requires a rewrite more than 1% smaller than the selected rival.
+HankPDF must also reach both of that rival's scores within 0.002.
+A loss to any rival prevents a win. Unchanged files cannot win.
+Check `relations` for lower-quality undercuts and losses on unchanged files.
+
+Exit code 2 indicates incomplete or inconsistent evidence. Use partial totals only for the reported pairs.
+Divide the paired byte totals after summing. Check the ordinary input count before reporting a rate.
+Exit code 0 indicates complete measurements. Check text, marks, forms and reader behavior before claiming a win.
+
 ## Read the result
 
 | Field | Interpretation |
