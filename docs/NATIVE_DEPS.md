@@ -42,12 +42,11 @@ mozjpeg rules (`hankpdf/engine/codecs/mozjpeg.py`):
 - The output is a baseline Huffman JPEG in YCbCr (`-baseline`; mozjpeg's defaults give trellis quantization and optimized Huffman tables). It is byte-deterministic for one mozjpeg version.
 - The Pillow quality option maps to a mozjpeg quality through a measured table (`QUALITY_MAP`). Measure it again with `scripts/bench_encoders.py --calibrate` when the mozjpeg version changes.
 
-### CI-built from source (tests only)
-For tests that exercise codecs the wheels can't cover:
+### Build from source
 
-| Dep | Source |
-|---|---|
-| jbig2enc | `https://github.com/agl/jbig2enc` pinned commit; built with AFL++ fuzz corpus in CI |
+The Docker and Windows workflows build jbig2enc from [the upstream source](https://github.com/agl/jbig2enc).
+Both use the revision in [versions.json](../.github/versions.json).
+The unit tests can run without this binary. Tests that need the binary report a skip if it is missing.
 
 ## Platform notes
 

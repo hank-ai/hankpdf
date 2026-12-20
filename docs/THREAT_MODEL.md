@@ -48,31 +48,22 @@ The CLI uses a short hash and recognized file type in place of document filename
 
 ### 6. Release artifact tampering
 
-```
-Attacker compromises our PyPI / GHCR / GitHub release → ships malicious wheel
-```
+A compromised build could distribute a modified package or container.
 
-**Mitigations:**
-- **PyPI trusted publishing via GitHub OIDC**, no long-lived API tokens that could leak.
-- **GHCR publishes via GitHub OIDC**. Each pushed image is cosign-signed (keyless, same OIDC issuer) and carries a SLSA v1 build-provenance attestation + SPDX SBOM. Consumers pin by digest and verify via `cosign verify` + `gh attestation verify`.
-- **Dockerfile pins the base image by digest** (`python:3.14-slim-trixie@sha256:…`). Every apt package is pinned to an explicit version. Dependabot's docker + github-actions + pip ecosystems propose bumps.
-- **Workflows pin every action by commit SHA** (not tag) so a compromised tag on `actions/*` can't silently change what we run.
-- **Windows release assets** ship SHA-256 sidecars next to every download, plus SLSA provenance. The installer script refuses to install if the sidecar is missing or mismatched.
-- **`.github/versions.json` is the single source of truth** for native-dep pins (jbig2enc commit, qpdf floor, Leptonica floor). CI fails if the SHA appears anywhere else in the repo (grep-and-fail).
-- **GitHub Releases include SHA-256 checksums** for every artifact + image digests; users can verify.
+- The release workflow uses GitHub OIDC for PyPI trusted publishing.
+- The Docker workflow uses the GitHub token to push images to GHCR. It uses OIDC to sign the image digest with cosign. It also publishes build provenance and an SPDX software bill of materials.
+- The Dockerfile pins the base image by digest and lists exact versions for the packages it requests from apt.
+- Workflows pin actions to commit hashes. CI checks that the jbig2enc commit appears only in `.github/versions.json`.
+- The Windows workflow creates SHA-256 files for the installer and the binary archive. It requests build provenance for the bundle.
 
-### 7. Supply chain: hostile dependency upgrade
+### 7. Dependency changes
 
-```
-Upstream gets compromised → we pull in a malicious version via `pip install`
-```
+A dependency update can change how a reader renders a document.
 
-**Mitigations:**
-- **Dep floor pins** on the sharp edges (qpdf ≥ 11.6.3, OpenJPEG ≥ 2.5.4).
-- **Dependabot** opens PRs for upgrades; CI runs the golden corpus before merge.
-- **Weekly pypdfium2 canary** measures rendering-fidelity drift on upgrades.
-- **No AGPL / GPL deps**, permissive only, reduces the legal-plus-technical surface.
-- **jbig2enc vendored** (upstream unmaintained) with a known-good commit hash.
+- Dependabot checks uv, Docker, GitHub Actions and pre-commit for updates each month.
+- CI runs the unit tests. Use the [benchmark procedure](PERFORMANCE.md) to compare rendering and compression before accepting a reader change.
+- The [roadmap](ROADMAP.md) lists the weekly PDFium comparison as planned work.
+- The Docker build compiles jbig2enc from a pinned source revision. See [native dependencies](NATIVE_DEPS.md) for version requirements.
 
 ### 8. Review and testing
 
