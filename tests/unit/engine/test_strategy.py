@@ -24,3 +24,15 @@ def test_classify_page(dominant, picture, ink, flat, wanted) -> None:
         pictures_dominate=dominant, has_pictures=picture, has_ink=ink, flat_paper=flat
     )
     assert result is wanted
+
+
+def test_sparse_scan_keeps_one_line_of_text_on_flat_paper() -> None:
+    from hankpdf.engine.mask import build_mask
+    from hankpdf.engine.rasterize import rasterize_page
+    from hankpdf.engine.strategy import route_page
+    from scripts.generate_corpus.make_compression_classes import sparse_text_page
+
+    scan = rasterize_page(sparse_text_page(), page_index=0, dpi=300)
+    mask = build_mask(scan, dpi=300)
+    route = route_page(scan, mask=mask, render_dpi=300, bg_dpi=100)
+    assert route.strategy == PageStrategy.TEXT_ONLY

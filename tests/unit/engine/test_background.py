@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -66,3 +67,42 @@ def test_empty_mask_just_downsamples() -> None:
     arr = np.asarray(bg.convert("RGB"))
     # Should still have a dark region near the middle (it wasn't inpainted).
     assert arr[150, 150].mean() < 60
+
+
+_PAPER = 235
+_NOISE_AMP = 3  # the fixture paper varies uniformly in [PAPER-3, PAPER+3]
+_HALO_GREY = 128
+_INK = 20
+
+
+def _haloed_page(seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
+    """Use a 300 DPI page with noisy paper, dark strokes and a 2 px grey halo.
+
+    The returned mask covers only the dark core of each stroke. The grey
+    anti-aliased ring lies outside the mask, as it does on real scans.
+    """
+    rng = np.random.default_rng(seed)
+    h, w = 400, 600
+    gray = rng.integers(_PAPER - _NOISE_AMP, _PAPER + _NOISE_AMP + 1, size=(h, w)).astype(np.uint8)
+    core = np.zeros((h, w), dtype=bool)
+    for y in range(40, 360, 40):  # horizontal strokes, 4 px thick
+        core[y : y + 4, 60:540] = True
+    for x in range(80, 540, 60):  # vertical strokes, 3 px thick
+        core[60:340, x : x + 3] = True
+    ring = cv2.dilate(core.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & ~core
+    gray[ring] = _HALO_GREY
+    gray[core] = _INK
+    rgb = np.repeat(gray[..., None], 3, axis=2)
+    return rgb, core
+
+
+def test_background_dilation_removes_glyph_halo() -> None:
+    rgb, core = _haloed_page()
+    bg = extract_background(
+        Image.fromarray(rgb), mask=Image.fromarray(core), source_dpi=300, target_dpi=150
+    )
+    arr = np.asarray(bg, dtype=np.int16)
+    deviation = np.abs(arr - _PAPER).max()
+    # An area average of paper pixels stays inside the noise band; +1 covers
+    # the final rounding to uint8.
+    assert deviation <= _NOISE_AMP + 1, f"halo left in background: max deviation {deviation}"

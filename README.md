@@ -139,6 +139,12 @@ images. A lossless chart, screenshot or logo can become an Indexed
 under the same quality guard as JPEG. Two options set how far it goes. Each default comes from `--mode`;
 an explicit value wins in every mode.
 
+Use standard mode to keep native text and graphics editable during ordinary compression.
+With the default minimum ratio of 1.5, fast mode can convert native pages to images.
+Use `--mode fast --min-ratio 1.0` to keep visible native text and graphics in fast mode.
+Options that force a page rebuild override this behavior.
+See the [size, quality and editability measurements](docs/PERFORMANCE.md).
+
 ```bash
 hankpdf in.pdf -o out.pdf --inplace-target-dpi 150     # downsample images placed above 225 DPI to 150 DPI
 hankpdf in.pdf -o out.pdf --inplace-ssim-floor 0.97    # accept more JPEG loss per image

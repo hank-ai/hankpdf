@@ -258,3 +258,27 @@ def test_compress_stream_routes_through_the_gate() -> None:
     report = compress_stream(io.BytesIO(pdf_bytes), out_buf, options=CompressOptions())
     assert "passthrough-ratio-floor" in report.warnings
     assert out_buf.getvalue() == pdf_bytes  # whole-doc passthrough returns input unchanged
+
+
+def test_size_guard_keeps_compact_image_and_reports_why() -> None:
+    """Keep the page when the rebuilt PDF costs more than the input slice."""
+    from PIL import Image
+
+    from scripts.generate_corpus.make_compression_classes import _single_image_pdf
+
+    # Seventeen shades require eight bits per index. A palette cannot shrink this scan.
+    image = Image.new("L", (8, 8), 255)
+    image.paste(Image.frombytes("L", (4, 4), bytes(range(16))), (2, 2))
+    source = _single_image_pdf(image, width_pt=612, height_pt=792, codec="flate")
+    output, report = compress(source, CompressOptions(min_ratio=0, max_workers=1))
+
+    assert report.pages_skipped_verbatim == (0,)
+    assert "page-1-kept-verbatim-not-smaller" in report.warnings
+    assert sum(report.image_skip_reasons.values()) == 1
+    with pikepdf.open(io.BytesIO(source)) as before, pikepdf.open(io.BytesIO(output)) as after:
+        original, kept = before.pages[0], after.pages[0]
+        assert kept.Contents.read_bytes() == original.Contents.read_bytes()
+        assert (
+            kept.Resources.XObject.Im0.read_raw_bytes()
+            == original.Resources.XObject.Im0.read_raw_bytes()
+        )
