@@ -1,8 +1,8 @@
 # Install
 
-HankPDF ships as a Python package. It needs a few native dependencies installed on the host: Tesseract 5, qpdf, and jbig2enc. One-line install on every major OS.
+The host setup below supports the v0.4.0 package and source checkouts. Both use Tesseract 5 and jbig2enc. v0.4.0 also checks the qpdf command. Source installations check the libqpdf version inside pikepdf, which its wheel supplies.
 
-> **Shortcut**: if you don't want to manage host deps, just use the Docker image — everything is baked in. See the Docker section below.
+> **Shortcut**: if you don't want to manage host deps, just use the Docker image, everything is baked in. See the Docker section below.
 
 ## macOS
 
@@ -42,7 +42,7 @@ hankpdf --doctor
 
 ## Windows
 
-Option A — Chocolatey + winget + our prebuilt jbig2:
+Option A, Chocolatey + winget + our prebuilt jbig2:
 
 ```powershell
 winget install Python.Python.3.14
@@ -52,7 +52,7 @@ choco install tesseract qpdf -y
 # Installs to %LOCALAPPDATA%\hankpdf\bin and adds to user PATH.
 # No administrator required. Open a new terminal after it runs.
 #
-# IMPORTANT: pin to a tagged release — `main` is a mutable branch and
+# IMPORTANT: pin to a tagged release, `main` is a mutable branch and
 # anyone with push access could swap the script between now and when
 # you `iex` it. The installer auto-verifies SHA-256 sidecars on every
 # asset, but the installer itself must come from an immutable URL.
@@ -64,7 +64,7 @@ hankpdf --doctor
 ```
 
 If the jbig2 installer fails (no release published yet, API rate-limit,
-corporate proxy blocking github.com), HankPDF still works — the MRC
+corporate proxy blocking github.com), HankPDF still works, the MRC
 pipeline falls back to CCITT G4 for the text layer. Outputs are
 typically 10-20% larger than with jbig2enc, but every other feature
 works identically and all tests pass. You can re-run the installer
@@ -73,7 +73,27 @@ later, or install `jbig2.exe` manually by downloading
 [hankpdf Releases](https://github.com/hank-ai/hankpdf/releases) page
 and placing the extracted directory on your PATH.
 
-Option B — **use Docker Desktop instead**. Simpler on Windows.
+Option B, **use Docker Desktop instead**. Simpler on Windows.
+
+## Optional: mozjpeg (smaller JPEG layers)
+
+mozjpeg is an optional JPEG encoder. When it is installed, HankPDF uses it for the JPEG layers (backgrounds, picture crops and photo pages). HankPDF accepts the optional encoding only if it saves bytes and meets the image quality checks. Without mozjpeg it uses Pillow.
+
+On macOS:
+
+```bash
+brew install mozjpeg
+```
+
+Homebrew installs mozjpeg "keg-only": its `cjpeg` is in `$(brew --prefix mozjpeg)/bin`, not on PATH. HankPDF looks there. The `cjpeg` on PATH is usually the libjpeg-turbo program; HankPDF does not use it, because its version line does not name mozjpeg.
+
+On Linux, build mozjpeg from https://github.com/mozilla/mozjpeg and put its `cjpeg` on PATH. Make sure that `cjpeg -version` prints "mozjpeg".
+
+To keep mozjpeg out of a run, pass `--jpeg-encoder pillow` (Python: `CompressOptions(jpeg_encoder="pillow")`). This pins the JPEG encoder when comparing runs.
+
+Run `hankpdf --doctor` to see which encoder HankPDF uses. The `mozjpeg` line gives the version and the path, or "not found".
+
+The Docker image does not contain mozjpeg.
 
 ## Docker (every OS)
 
@@ -108,9 +128,9 @@ docker run --rm \
 hankpdf --doctor
 ```
 
-Should print Python version, hankpdf version, engine version, and the version + path of every native dep. Exits 0 if the environment passes all floor checks (qpdf ≥ 11.6.3, OpenJPEG ≥ 2.5.4, Pillow `MAX_IMAGE_PIXELS` set, etc. — see `docs/ARCHITECTURE.md` §3 and `docs/ROADMAP.md` T0.9).
+The diagnostic prints Python, HankPDF, engine and native dependency versions. For a source checkout it identifies libqpdf inside pikepdf. Exit 0 means the environment checks passed, including libqpdf ≥ 11.6.3, OpenJPEG ≥ 2.5.4 and the Pillow pixel limit. See `docs/ARCHITECTURE.md` §3.
 
-If anything is missing or out of date, `--doctor` exits 41 with a specific remediation message per missing item.
+If a required dependency fails its check, `--doctor` reports the failure and exits 41. A missing optional encoder does not change the exit code.
 
 ## Upgrading
 

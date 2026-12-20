@@ -17,19 +17,13 @@ def test_negative_or_huge_max_workers_is_usage_error(
     tmp_path,  # type: ignore[no-untyped-def]
     capsys,  # type: ignore[no-untyped-def]
 ) -> None:
-    """Negative or >256 values must exit 2 (argparse usage error).
-
-    argparse exits 2 via SystemExit on ArgumentTypeError — that's the
-    Python argparse contract. Our spec maps EXIT_USAGE=40 only for paths
-    that reach main() past argparse; arg-validation errors are 2.
-    """
+    """Refused argument values use the documented CLI usage exit code."""
     in_path = tmp_path / "in.pdf"
     in_path.write_bytes(b"%PDF-1.7\n")
     out_path = tmp_path / "out.pdf"
     with pytest.raises(SystemExit) as excinfo:
         main([str(in_path), "-o", str(out_path), "--max-workers", bad])
-    # argparse.ArgumentTypeError → sys.exit(2)
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == 40
     err = capsys.readouterr().err
     assert "max-workers" in err.lower() or "max_workers" in err.lower()
 

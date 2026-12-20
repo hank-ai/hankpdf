@@ -22,8 +22,8 @@
 # qpdf 11.3.0, which has qpdf #1050 — a silent character-drop bug in
 # 11.0.0–11.6.2 affecting /ID, XMP in encrypted files, bookmark names,
 # form-field values, and encryption keys. SECURITY.md and docs/ROADMAP.md
-# mandate qpdf >= 11.6.3; trixie ships qpdf 12.2.0. The build-time assert
-# in the runtime stage fails the image build if the floor ever regresses.
+# mandate libqpdf >= 11.6.3. The runtime stage checks the library loaded by
+# the installed pikepdf wheel after the locked Python environment is ready.
 FROM python:3.14-slim-trixie@sha256:b877e50bd90de10af8d82c57a022fc2e0dc731c5320d762a27986facfc3355c1 AS builder
 
 # Pin every apt package to the exact version currently in trixie/main
@@ -132,16 +132,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# qpdf version floor (SECURITY.md + docs/ROADMAP.md): pre-11.6.3 has a
-# silent character-drop bug (qpdf #1050) affecting /ID, XMP in encrypted
-# files, bookmark names, form fields, and encryption keys. Fail the build
-# if the installed qpdf ever regresses below the floor — far cheaper to
-# catch in CI than in production on a signed document. The regex allows
-# qpdf >= 11.6.3 (any 11.6.x where x>=3, any 11.7+, any 11.10+, any 12+).
-RUN qpdf --version | head -1 | grep -qE '^qpdf version (1[2-9]|11\.(6\.[3-9]|6\.[1-9][0-9]+|[7-9]|1[0-9]+))' \
-    || (echo "FATAL: qpdf floor >= 11.6.3 violated. See SECURITY.md / qpdf #1050." >&2; \
-        qpdf --version >&2; exit 1)
-
 # Copy the vendored jbig2 binary from the builder stage.
 COPY --from=builder /usr/local/bin/jbig2 /usr/local/bin/jbig2
 
@@ -150,6 +140,25 @@ COPY --from=builder /usr/local/bin/jbig2 /usr/local/bin/jbig2
 # `hankpdf --doctor` can echo it).
 COPY .github/versions.json /etc/hankpdf/versions.json
 
+# Non-root runtime user.
+RUN groupadd --gid 1000 hankpdf \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /sbin/nologin hankpdf
+
+# Install HankPDF with uv + frozen lockfile.
+#
+# Install the versions recorded in uv.lock. The --no-dev flag leaves
+# development tools out of the runtime image.
+#
+# uv itself is pulled via `pip install uv`; we pin the uv version so this
+# is a single reproducibility surface (bumped by Dependabot pip ecosystem).
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE /app/
+COPY hankpdf /app/hankpdf
+RUN pip install --no-cache-dir "uv==0.9.9" \
+    && uv sync --frozen --no-dev --no-editable \
+    && rm -rf /root/.cache/uv
+ENV PATH="/app/.venv/bin:${PATH}"
+
 # Write /etc/hankpdf/build-info.json with the canonical runtime
 # identity. `hankpdf --version` and `--doctor` both read this file
 # and include it in every CompressReport so an on-call can tie an
@@ -157,11 +166,12 @@ COPY .github/versions.json /etc/hankpdf/versions.json
 #
 # The file ends up in the final image layer immediately before USER
 # hankpdf, so the hankpdf user can read it (world-readable by default).
-# qpdf / tesseract / python versions are probed at write time so a
+# Probe the libqpdf loaded by the installed engine and enforce its runtime floor.
+# Tesseract and Python versions are also read at build time so a
 # future apt refresh that changes them is reflected here without a
 # Dockerfile edit.
 RUN set -eu; \
-    QPDF_VER="$(qpdf --version | head -n1 | awk '{print $3}')"; \
+    QPDF_VER="$(python -c 'from hankpdf._environment import _check_qpdf; failures = []; version = _check_qpdf(failures); print(version); raise SystemExit(str(failures) if failures else 0)')"; \
     TESS_VER="$(tesseract --version 2>&1 | head -n1 | awk '{print $2}')"; \
     PY_VER="$(python3 --version | awk '{print $2}')"; \
     LEP_VER="$(dpkg-query -W -f '${Version}' libleptonica-dev 2>/dev/null || echo unknown)"; \
@@ -180,28 +190,6 @@ RUN set -eu; \
         "  \"os_platform\": \"debian-trixie\"" \
         '}' > /etc/hankpdf/build-info.json; \
     cat /etc/hankpdf/build-info.json
-
-# Non-root runtime user.
-RUN groupadd --gid 1000 hankpdf \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /sbin/nologin hankpdf
-
-# Install HankPDF with uv + frozen lockfile.
-#
-# `pip install /app` floats every transitive (wheel index picks the newest
-# compatible build each image build) — a supply-chain hole the same shape
-# as floating action tags. `uv sync --frozen` refuses to run if uv.lock is
-# out of sync with pyproject.toml, so the image ships EXACTLY what CI
-# tested. --no-dev drops pytest/ruff/mypy from the runtime image.
-#
-# uv itself is pulled via `pip install uv`; we pin the uv version so this
-# is a single reproducibility surface (bumped by Dependabot pip ecosystem).
-WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE NOTICE /app/
-COPY hankpdf /app/hankpdf
-RUN pip install --no-cache-dir "uv==0.9.9" \
-    && uv sync --frozen --no-dev --no-editable \
-    && rm -rf /root/.cache/uv
-ENV PATH="/app/.venv/bin:${PATH}"
 
 # Entrypoint wrapper: prints an actionable hint when /data is not
 # writable by uid 1000 before invoking hankpdf. See E1 + docker/README.md.

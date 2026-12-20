@@ -23,3 +23,12 @@ import pytest  # noqa: E402
 @pytest.fixture(scope="session")
 def minimal_pdf_bytes_fixture() -> bytes:
     return minimal_pdf_bytes()
+
+
+@pytest.fixture(autouse=True)
+def small_page_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep small synthetic fixtures in this interpreter for tests that patch the engine."""
+    import os
+
+    if "HANKPDF_INLINE_BELOW_PAGES" not in os.environ:
+        monkeypatch.setenv("HANKPDF_INLINE_BELOW_PAGES", "4")

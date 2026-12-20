@@ -177,6 +177,7 @@ def test_compose_output_has_no_fg_xobject_when_using_imagemask() -> None:
 # ---------- bg_color_mode (Task 3) ----------
 
 import io  # noqa: E402
+import zlib  # noqa: E402
 
 import pikepdf  # noqa: E402
 
@@ -273,10 +274,10 @@ import pytest  # noqa: E402
     reason="Pillow build lacks OpenJPEG — bg_codec='jpeg2000' falls back to JPEG",
 )
 def test_compose_mrc_jpeg2000_bg_option() -> None:
-    """bg_codec='jpeg2000' produces a /JPXDecode-filtered background."""
+    """Select JPEG 2000 when it saves bytes at the required quality."""
     fg = _black_blob_foreground()
     mask = _blank_mask()
-    bg = _blank_background()
+    bg = _natural_image("RGB", (300, 300))
     out = compose_mrc_page(
         foreground=fg,
         foreground_color=(0, 0, 0),
@@ -292,8 +293,8 @@ def test_compose_mrc_jpeg2000_bg_option() -> None:
 
 
 def test_bg_jpeg_quality_affects_output_size() -> None:
-    """Lower bg_jpeg_quality produces smaller output — confirms the knob works."""
-    bg = _blank_background()
+    """Lower JPEG quality reduces the size of a textured background."""
+    bg = _natural_image("RGB", (300, 300))
     fg = _black_blob_foreground()
     mask = _blank_mask()
     out_hi = compose_mrc_page(
@@ -381,3 +382,155 @@ def test_jpeg2000_produces_smaller_bg_than_jpeg_on_paper_texture() -> None:
             f"JPEG2000 must be >=5% smaller when available: "
             f"jpeg={len(out_jpeg):,}, jpx={len(out_jpx):,}"
         )
+
+
+# ---------------------------------------------------------------------------
+# JPEG 2000 settings and quality matching
+# ---------------------------------------------------------------------------
+
+from hankpdf.engine import compose as compose_mod  # noqa: E402
+
+needs_openjpeg = pytest.mark.skipif(
+    not _openjpeg_available(),
+    reason="Pillow build lacks OpenJPEG",
+)
+
+
+def _cod_fields(jp2: bytes) -> tuple[int, int]:
+    """Return (MCT flag, wavelet transform) from the COD marker of a JPEG 2000 stream.
+
+    Walks the main-header marker segments from SOC. In the COD segment the
+    MCT flag is the fourth SGcod byte and the transform is the fifth SPcod
+    byte: 0 means the irreversible 9-7 wavelet, 1 the reversible 5-3.
+    """
+    soc = jp2.find(b"\xff\x4f\xff\x51")
+    assert soc >= 0, "no JPEG 2000 codestream found"
+    pos = soc + 2
+    while pos + 4 <= len(jp2):
+        marker = jp2[pos : pos + 2]
+        length = int.from_bytes(jp2[pos + 2 : pos + 4], "big")
+        if marker == b"\xff\x52":
+            return jp2[pos + 8], jp2[pos + 13]
+        if marker == b"\xff\x90":  # SOT: the main header ended
+            break
+        pos += 2 + length
+    msg = "no COD marker in the main header"
+    raise AssertionError(msg)
+
+
+def _natural_image(mode: str = "RGB", size: tuple[int, int] = (320, 240)) -> Image.Image:
+    """Smooth gradients, soft shapes and mild texture: a stand-in for a scan background."""
+    w, h = size
+    yy, xx = np.mgrid[0:h, 0:w]
+    base = 200 + 30 * np.sin(xx / 37.0) + 20 * np.cos(yy / 23.0)
+    rng = np.random.default_rng(seed=7)
+    tex = rng.normal(0, 3, size=(h, w))
+    chans = [np.clip(base + tex + k * 6, 0, 255).astype(np.uint8) for k in range(3)]
+    rgb = Image.fromarray(np.dstack(chans))
+    return rgb if mode == "RGB" else rgb.convert("L")
+
+
+def _stored_jpeg(data: bytes, filt: object) -> bytes | None:
+    """Return the JPEG stream of a stored JPEG layer (plain or under Flate), else None."""
+    if str(filt) == "/DCTDecode":
+        return data
+    if isinstance(filt, pikepdf.Array) and [str(f) for f in filt] == [
+        "/FlateDecode",
+        "/DCTDecode",
+    ]:
+        return zlib.decompress(data)
+    return None
+
+
+@needs_openjpeg
+def test_jpeg2000_lossy_uses_irreversible_wavelet_and_mct_for_rgb() -> None:
+    data = compose_mod._jpeg2000_bytes(_natural_image("RGB"), rate=40.0)
+    assert data is not None
+    mct, transform = _cod_fields(data)
+    assert mct == 1, "RGB input must use the multiple component transform"
+    assert transform == 0, "lossy coding must use the irreversible 9-7 wavelet"
+
+
+@needs_openjpeg
+def test_jpeg2000_lossy_gray_has_no_component_transform() -> None:
+    data = compose_mod._jpeg2000_bytes(_natural_image("L"), rate=40.0)
+    assert data is not None
+    mct, transform = _cod_fields(data)
+    assert mct == 0
+    assert transform == 0
+
+
+@needs_openjpeg
+@pytest.mark.parametrize("mode", ["RGB", "L"])
+@pytest.mark.parametrize("subsampling", [0, 2])
+def test_jpeg2000_match_is_never_larger_and_never_worse_than_jpeg(
+    mode: str, subsampling: int
+) -> None:
+    """The two guarantees of the matcher hold by construction."""
+    img = _natural_image(mode)
+    jpeg = compose_mod._jpeg_bytes(img, 55, subsampling=subsampling)
+    data, filt = compose_mod._encode_bg(
+        img, bg_codec="jpeg2000", jpeg_quality=55, subsampling=subsampling
+    )
+    if _stored_jpeg(data, filt) is not None:
+        assert _stored_jpeg(data, filt) == jpeg  # JPEG 2000 did not win; the JPEG is kept
+        return
+    assert str(filt) == "/JPXDecode"
+    assert len(data) <= len(jpeg)
+    with Image.open(io.BytesIO(jpeg)) as dec:
+        jpeg_psnr = compose_mod._psnr_db(img, dec)
+    jpx_psnr = compose_mod._jpeg2000_psnr(img, data)
+    assert jpx_psnr is not None
+    assert jpx_psnr >= jpeg_psnr - compose_mod._PSNR_MATCH_TOLERANCE_DB
+
+
+@needs_openjpeg
+@pytest.mark.parametrize("size", [(16, 16), (24, 24), (40, 30)])
+def test_jpeg2000_match_is_never_larger_than_jpeg_on_a_small_image(
+    size: tuple[int, int],
+) -> None:
+    """Keep the smaller JPEG if the JPEG 2000 header exceeds its size.
+
+    OpenJPEG does not hit the requested rate on a small image. At the
+    JPEG's own size it wrote 256 to 260 bytes where the JPEG stream had
+    166 to 189 (measured 2026-11-11). The matcher must then keep the JPEG.
+    """
+    img = _natural_image("L", size)
+    jpeg = compose_mod._jpeg_bytes(img, 45)
+    data, filt = compose_mod._encode_bg(img, bg_codec="jpeg2000", jpeg_quality=45)
+    assert len(data) <= len(jpeg)
+    if str(filt) != "/JPXDecode":
+        assert _stored_jpeg(data, filt) == jpeg
+
+
+@needs_openjpeg
+def test_jpeg2000_flat_image_is_matched_losslessly() -> None:
+    """Keep every pixel when the reference JPEG is exact."""
+    img = Image.new("RGB", (120, 90), (240, 240, 240))
+    data, filt = compose_mod._encode_bg(
+        img, bg_codec="jpeg2000", jpeg_quality=55, jpeg_encoder="pillow"
+    )
+    # Both the wrapped JPEG and the lossless JPEG 2000 must preserve the pixels.
+    stored = _stored_jpeg(data, filt)
+    if stored is None:
+        assert str(filt) == "/JPXDecode"
+    with Image.open(io.BytesIO(data if stored is None else stored)) as dec:
+        assert np.array_equal(np.asarray(dec.convert("RGB")), np.asarray(img))
+
+
+def test_encode_bg_keeps_jpeg_when_jpeg2000_does_not_win(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = _natural_image("RGB")
+    monkeypatch.setattr(compose_mod, "_jpeg2000_matched", lambda _image, _jpeg: None)
+    data, filt = compose_mod._encode_bg(img, bg_codec="jpeg2000", jpeg_quality=55)
+    assert _stored_jpeg(data, filt) == compose_mod._jpeg_bytes(img, 55)
+
+
+def test_store_jpeg_wraps_a_flat_layer_under_flate() -> None:
+    """Flate compresses repeated codes in a flat JPEG layer."""
+    jpeg = compose_mod._jpeg_bytes(Image.new("RGB", (800, 600), (240, 236, 228)), 55)
+    data, filt = compose_mod._store_jpeg(jpeg)
+    assert [str(f) for f in filt] == ["/FlateDecode", "/DCTDecode"]
+    assert len(data) <= len(jpeg) * (1 - compose_mod.FLATE_WRAP_MIN_SAVING)
+    assert zlib.decompress(data) == jpeg

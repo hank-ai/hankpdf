@@ -180,14 +180,47 @@ def test_compress_signed_allow_invalidation_marks_report() -> None:
         data,
         options=CompressOptions(allow_signed_invalidation=True, mode="fast"),
     )
-    # Either the run completed (status="ok") or the per-page gate
-    # whole-doc-passthrough'd. In the passthrough case we'd see signature_state
-    # = "none" because we didn't actually invalidate anything — the bytes
-    # were copied. Match either acceptable outcome.
-    assert report.signature_state in {"invalidated-allowed", "none"}
-    if report.status == "ok":
+    if out == data:
+        assert report.signature_state == "passthrough-preserved"
+        assert report.signature_invalidated is False
+    else:
         assert report.signature_state == "invalidated-allowed"
         assert report.signature_invalidated is True
     # Smoke: output is a real PDF (even if passed through).
     assert out.startswith(b"%PDF-")
     _ = io  # lint
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("fixture", "opt_in", "expected"),
+    [
+        (SIMPLE, "--allow-signed-invalidation", "invalidated-allowed"),
+        (CERTIFYING, "--allow-certified-invalidation", "certified-invalidated-allowed"),
+    ],
+)
+def test_signed_size_gate_reports_subsets_and_splits(
+    tmp_path, capsys, fixture, opt_in, expected
+) -> None:
+    import json
+
+    import pikepdf
+
+    from hankpdf.cli.main import main
+
+    # Carry the synthetic signature markers onto a two-page fixture.
+    source = tmp_path / "input.pdf"
+    with pikepdf.open(fixture) as pdf:
+        pdf.add_blank_page()
+        pdf.save(source)
+    args = [str(source), "-o", str(tmp_path / "copy.pdf"), opt_in, "--report", "json"]
+    for extra in (
+        ["--min-input-mb", "10", "--pages", "1"],
+        ["--min-ratio", "1000", "--pages", "1"],
+        ["--min-input-mb", "10", "--max-output-mb", "0.0005"],
+    ):
+        assert main([*args, *extra]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["exit_code"] == 2
+        assert report["signature_state"] == expected
+        assert report["signature_invalidated"] is True

@@ -1,30 +1,19 @@
-# Test Corpus
+# Public test corpus
 
-Real PDFs are **not committed**. They're fetched on demand from the URLs (or S3 mirror) listed in `manifest.json`, into `_cache/` which is `.gitignore`'d.
+The manifest identifies seven public-source PDFs covering 302 pages. They include monochrome and colour scans, a native document with photographs, and a report mixing native pages with scanned letters. Each entry lists its source, rights information, byte and page counts, SHA-256 digest, and image characteristics. PDFs are cached locally under `_cache/`.
 
-## Add a fixture
+| Collection | Documents |
+|---|---|
+| NASA Technical Reports Server | [Airship traffic](https://ntrs.nasa.gov/citations/19930086910), [Airfoil serrations](https://ntrs.nasa.gov/citations/19720023342), [AFTI research](https://ntrs.nasa.gov/citations/19910014815) |
+| U.S. Government Publishing Office | [Capitol photographs](https://www.govinfo.gov/app/details/SERIALSET-09520_00_00-004-0007-0000), [Federal Register](https://www.govinfo.gov/app/details/FR-1950-06-01), [GAO report](https://www.govinfo.gov/app/details/GAOREPORTS-GAO-06-788) |
+| U.S. Geological Survey | [Grand Canyon publication](https://pubs.usgs.gov/publication/gip189) |
 
-See `tests/STRATEGY.md` → "How to add a corpus fixture."
+Fetch the corpus, verify the cache, or select fixtures by tag.
 
-## Fetch
-
-```bash
-python scripts/fetch_corpus.py         # fetch everything
-python scripts/fetch_corpus.py --tag mono    # fetch only fixtures tagged "mono"
-python scripts/fetch_corpus.py --verify      # fetch + SHA-256 verify
+```sh
+python scripts/fetch_corpus.py
+python scripts/fetch_corpus.py --verify
+python scripts/fetch_corpus.py --tag bitonal
 ```
 
-## Synthetic fixtures
-
-`scripts/generate_corpus/` builds deterministic synthetic weird-PDF fixtures (corrupt xref, JBIG2-in-stream, malformed `/Length`, etc.). Those land in `_generated/`, also `.gitignore`'d.
-
-## Layout
-
-```
-tests/corpus/
-├── README.md           (this file)
-├── manifest.json       (upstream URLs + SHA-256 + tags + license)
-├── _cache/             (downloaded real PDFs; gitignored)
-├── _generated/         (synthetic fixtures; gitignored)
-└── golden/             (expected-output JSON per fixture; committed)
-```
+The generators under `scripts/generate_corpus/` also create deterministic scans, vector pages, forms and outlines locally.

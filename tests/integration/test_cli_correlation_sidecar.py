@@ -122,9 +122,6 @@ def test_correlation_sidecar_not_written_on_stdout(tmp_path: Path) -> None:
     input_pdf = tmp_path / "in.pdf"
     _make_small_pdf(input_pdf)
 
-    # When redirecting stdout to a buffer, main() still writes to the
-    # redirected file descriptor. We don't care about the output here,
-    # only that no sidecar ends up in tmp_path for output name "-".
     before = set(tmp_path.glob("*_correlation.json"))
     import contextlib
     import io
@@ -137,15 +134,14 @@ def test_correlation_sidecar_not_written_on_stdout(tmp_path: Path) -> None:
     # stream with a BytesIO attached.
     bio = io.BytesIO()
 
-    class _FakeStdout:
-        buffer = bio
-
-    with contextlib.redirect_stdout(_FakeStdout()):  # type: ignore[arg-type]
+    stream = io.TextIOWrapper(bio)
+    with contextlib.redirect_stdout(stream):
         try:
             rc = main([str(input_pdf), "-o", "-", "--quiet"])
         except SystemExit as exc:
             rc = int(exc.code or 0)
     assert rc in {0, 2}
 
+    assert bio.getvalue().startswith(b"%PDF-")
     after = set(tmp_path.glob("*_correlation.json"))
     assert before == after, "sidecar should not have been written for stdout output"

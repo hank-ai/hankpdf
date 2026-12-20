@@ -18,14 +18,16 @@ def test_atomic_write_refuses_symlinked_partial_path(tmp_path) -> None:
     partial.symlink_to(bait)
     with pytest.raises(OSError):
         _atomic_write_bytes(final, b"hello")
+    assert partial.is_symlink()
     assert bait.read_text() == "untouched"
 
 
-def test_atomic_write_happy_path_overwrites_pre_existing_partial(tmp_path) -> None:
-    """Regression: a pre-existing NON-symlink partial gets overwritten cleanly."""
+def test_atomic_write_preserves_another_writers_partial(tmp_path) -> None:
     final = tmp_path / "out.pdf"
     partial = tmp_path / f"out.pdf{PARTIAL_SUFFIX}"
-    partial.write_bytes(b"stale")
-    _atomic_write_bytes(final, b"fresh")
-    assert final.read_bytes() == b"fresh"
-    assert not partial.exists()
+    final.write_bytes(b"complete")
+    partial.write_bytes(b"busy")
+    with pytest.raises(FileExistsError):
+        _atomic_write_bytes(final, b"fresh")
+    assert partial.read_bytes() == b"busy"
+    assert final.read_bytes() == b"complete"

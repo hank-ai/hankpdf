@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import random
 import shutil
+import zlib
 
 import pikepdf
 import pytest
@@ -37,15 +39,15 @@ def _make_text_only_pdf() -> bytes:
 
 
 def _make_image_only_pdf() -> bytes:
-    """One-page PDF with a 50KB image XObject."""
+    """A synthetic RGB image whose stream dominates the native page objects."""
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(612, 792))
     image_stream = pdf.make_stream(
-        b"\x00" * 50_000,
+        zlib.compress(random.Random(93).randbytes(128 * 128 * 3)),
         Type=pikepdf.Name.XObject,
         Subtype=pikepdf.Name.Image,
-        Width=100,
-        Height=100,
+        Width=128,
+        Height=128,
         BitsPerComponent=8,
         ColorSpace=pikepdf.Name.DeviceRGB,
         Filter=pikepdf.Name.FlateDecode,
@@ -73,30 +75,75 @@ def _make_2page_mixed_pdf() -> bytes:
     return buf.getvalue()
 
 
+@pytest.fixture
+def raster_calls(monkeypatch):
+    """Record normal page renders without altering the output of the compressor."""
+    from hankpdf.engine import rasterize
+
+    original = rasterize.rasterize_page
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["dpi"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rasterize, "rasterize_page", record)
+    return calls
+
+
 def test_native_pdf_hits_whole_doc_passthrough() -> None:
-    """100% native PDF: whole-doc shortcut fires; output is byte-identical."""
+    """A small native PDF stays byte-identical when compression misses the ratio floor."""
     pdf_bytes = _make_text_only_pdf()
     out_bytes, report = compress(pdf_bytes, options=CompressOptions())
     assert out_bytes == pdf_bytes
     assert report.status == "passed_through"
-    assert any("passthrough-no-image-content" in w for w in report.warnings)
+    assert "passthrough-ratio-floor" in report.warnings
+
+
+@pytest.mark.parametrize("min_ratio", [1.0, 1.5])
+def test_fast_compresses_a_photo_without_rebuilding_the_native_text_page(min_ratio: float) -> None:
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = vector_text_over_image_page()
+    output, report = compress(
+        source, CompressOptions(mode="fast", min_ratio=min_ratio, max_workers=1)
+    )
+
+    assert report.images_replaced_in_place == 1
+    assert report.strategy_distribution["in_place"] == 1
+    assert len(output) < len(source)
+    with pikepdf.open(io.BytesIO(source)) as original, pikepdf.open(io.BytesIO(output)) as saved:
+        assert saved.pages[0].Contents.read_bytes() == original.pages[0].Contents.read_bytes()
+        source_image = original.pages[0].images["/Im0"].read_raw_bytes()
+        assert saved.pages[0].images["/Im0"].read_raw_bytes() != source_image
+
+
+def test_fast_can_rebuild_a_native_page_to_meet_requested_savings() -> None:
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = vector_text_over_image_page()
+    output, report = compress(source, CompressOptions(mode="fast", min_ratio=4.0, max_workers=1))
+
+    assert report.status == "ok"
+    assert len(output) * 4 <= len(source)
+    assert report.candidate_wins["mrc"] == 1
 
 
 @_requires_tesseract
-def test_re_ocr_disables_the_gate() -> None:
+def test_re_ocr_disables_the_gate(raster_calls) -> None:
     """--re-ocr forces every page through MRC even on a native PDF."""
     pdf_bytes = _make_text_only_pdf()
     options = CompressOptions(re_ocr=True, skip_verify=True)
-    _, report = compress(pdf_bytes, options=options)
-    assert not any("passthrough-no-image-content" in w for w in report.warnings)
+    compress(pdf_bytes, options=options)
+    assert raster_calls
 
 
-def test_strip_text_layer_disables_the_gate() -> None:
+def test_strip_text_layer_disables_the_gate(raster_calls) -> None:
     """--strip-text-layer forces every page through MRC."""
     pdf_bytes = _make_text_only_pdf()
     options = CompressOptions(strip_text_layer=True, skip_verify=True)
-    _, report = compress(pdf_bytes, options=options)
-    assert not any("passthrough-no-image-content" in w for w in report.warnings)
+    compress(pdf_bytes, options=options)
+    assert raster_calls
 
 
 def test_legal_mode_disables_the_gate() -> None:
@@ -116,23 +163,36 @@ def test_legal_mode_disables_the_gate() -> None:
         compress(pdf_bytes, options=options)
 
 
-def test_threshold_zero_forces_full_pipeline() -> None:
-    """min_image_byte_fraction=0.0 disables the gate (every page MRC-worthy)."""
-    pdf_bytes = _make_text_only_pdf()
-    options = CompressOptions(min_image_byte_fraction=0.0, skip_verify=True)
-    _, report = compress(pdf_bytes, options=options)
-    assert not any("passthrough-no-image-content" in w for w in report.warnings)
+@pytest.fixture
+def page_decisions(monkeypatch):
+    from hankpdf.engine import per_page_gate
+
+    original = per_page_gate.run_per_page_gate
+    decisions = []
+
+    def record(*args, **kwargs):
+        result = original(*args, **kwargs)
+        decisions.extend(result.mrc_worthy)
+        return result
+
+    monkeypatch.setattr(per_page_gate, "run_per_page_gate", record)
+    return decisions
+
+
+def test_threshold_zero_marks_even_native_pages_as_mrc_worthy(page_decisions) -> None:
+    """The gate can select a native page while later planning retains its vectors."""
+    source = _make_text_only_pdf()
+    compress(source, options=CompressOptions(min_image_byte_fraction=0, min_ratio=0))
+    assert page_decisions == [True]
 
 
 @pytest.mark.slow
 @_requires_tesseract
-def test_verify_disables_the_gate() -> None:
-    """--verify forces every page through MRC + verifier so the
-    aggregator's metrics aren't polluted by synthetic verdicts."""
-    pdf_bytes = _make_text_only_pdf()
-    options = CompressOptions(skip_verify=False)
-    _, report = compress(pdf_bytes, options=options)
-    assert not any("passthrough-no-image-content" in w for w in report.warnings)
+def test_verify_disables_the_gate(page_decisions) -> None:
+    source = _make_text_only_pdf()
+    _, report = compress(source, options=CompressOptions(skip_verify=False, min_ratio=0))
+    assert page_decisions == [True]
+    assert report.verifier.status == "pass"
 
 
 def test_partial_mrc_run_skips_only_text_pages() -> None:
@@ -196,5 +256,46 @@ def test_compress_stream_routes_through_the_gate() -> None:
     pdf_bytes = _make_text_only_pdf()
     out_buf = io.BytesIO()
     report = compress_stream(io.BytesIO(pdf_bytes), out_buf, options=CompressOptions())
-    assert any("passthrough-no-image-content" in w for w in report.warnings)
+    assert "passthrough-ratio-floor" in report.warnings
     assert out_buf.getvalue() == pdf_bytes  # whole-doc passthrough returns input unchanged
+
+
+def test_size_guard_keeps_compact_image_and_reports_why() -> None:
+    """Keep the page when the rebuilt PDF costs more than the input slice."""
+    from PIL import Image
+
+    from scripts.generate_corpus.make_compression_classes import _single_image_pdf
+
+    # Seventeen shades require eight bits per index. A palette cannot shrink this scan.
+    image = Image.new("L", (8, 8), 255)
+    image.paste(Image.frombytes("L", (4, 4), bytes(range(16))), (2, 2))
+    source = _single_image_pdf(image, width_pt=612, height_pt=792, codec="flate")
+    output, report = compress(source, CompressOptions(min_ratio=0, max_workers=1))
+
+    assert report.pages_skipped_verbatim == (0,)
+    assert "page-1-kept-verbatim-not-smaller" in report.warnings
+    assert sum(report.image_skip_reasons.values()) == 1
+    with pikepdf.open(io.BytesIO(source)) as before, pikepdf.open(io.BytesIO(output)) as after:
+        original, kept = before.pages[0], after.pages[0]
+        assert kept.Contents.read_bytes() == original.Contents.read_bytes()
+        assert (
+            kept.Resources.XObject.Im0.read_raw_bytes()
+            == original.Resources.XObject.Im0.read_raw_bytes()
+        )
+
+
+def test_fast_preserves_text_when_the_content_scan_is_incomplete() -> None:
+    import base64
+
+    from scripts.generate_corpus.make_compression_classes import vector_text_over_image_page
+
+    source = io.BytesIO()
+    with pikepdf.open(io.BytesIO(vector_text_over_image_page())) as pdf:
+        stream = pdf.pages[0].Contents
+        drawing = stream.read_bytes()
+        stream.write(base64.a85encode(drawing) + b"~>", filter=pikepdf.Name.ASCII85Decode)
+        pdf.save(source, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none)
+    output, report = compress(source.getvalue(), CompressOptions(mode="fast", min_ratio=1.0))
+    assert "page-1-geometry-scan-incomplete-no-downsampling" in report.warnings
+    with pikepdf.open(io.BytesIO(output)) as saved:
+        assert saved.pages[0].Contents.read_bytes() == drawing

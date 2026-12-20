@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Choosing a representation for scanned PDF pages</title>
+  <style>
+  :root { color-scheme: light dark; }
+  body { color: #202225; background: #fff; font: 1rem/1.65 Georgia, serif; }
+  .wrap { max-width: 48rem; margin: auto; padding: 2rem 1rem 4rem; }
+  h1, h2 { line-height: 1.2; }
+  h1 { font-size: 2rem; }
+  h2 { margin-top: 2rem; font-size: 1.45rem; }
+  a { color: #03479c; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #e8e8e8; background: #171819; }
+    a { color: #a4caff; }
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Choosing a representation for scanned PDF pages</h1>
+  <p>A scanned form can put pencil marks, printed type and a photograph on the same page. A useful compression benchmark checks each of those elements independently. A smaller file offers little value if a faint entry disappears or the page loses its searchable text.</p>
+  <h2>Prepare the recognition view</h2>
+  <p>Resolution, uneven lighting and noise affect the text an OCR engine reads. Tesseract documents adaptive thresholding and deskewing as possible preprocessing steps. Use generated examples with known digits and thin strokes to evaluate a preprocessing choice. Keep the original rendered page for comparison, including coloured marks that an OCR-oriented binary view can discard. <a href="https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html">Tesseract image-quality guide</a>.</p>
+  <h2>Choose which parts to encode separately</h2>
+  <p>The Mixed Raster Content model represents a document with image planes and a selector. In HankPDF, the corresponding page decision is whether to keep the source drawing commands, encode an entire picture, or rebuild a scan with ink masks, picture regions and a background. A red stamp crossing black type tests the need for distinct ink colours. A photograph beside a margin note tests whether each region retains enough resolution. <a href="https://www.itu.int/rec/T-REC-T.44/en">ITU-T T.44, Mixed Raster Content</a>.</p>
+  <p>Flat artwork can sometimes retain every colour with a palette. Each sample then selects a palette entry instead of carrying a full colour tuple. Transparency is a separate concern. The PNG specification describes these concepts independently, including cases where palette entries have their own alpha values. When testing PDF colour or mask output, compare the final composited pixels on the source background. <a href="https://www.w3.org/TR/png-3/#4Concepts.Indexing">PNG specification on indexed colour</a>.</p>
+  <h2>Compare at matched quality</h2>
+  <p>Render each tool's output and the original at the same scale, on the same pages. SSIM measures changes in image structure. A page average can conceal a single damaged digit or a locally discoloured annotation. Record luminance, colour-channel and tile scores alongside text agreement, retained vector content, annotation counts and bytes. Report unavailable tools and unchanged files separately. <a href="https://www.cns.nyu.edu/~lcv/ssim/">Wang and colleagues on SSIM</a>. <a href="../PERFORMANCE.md">HankPDF benchmark procedure</a>.</p>
+</main>
+</body>
+</html>

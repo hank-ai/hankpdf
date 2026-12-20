@@ -25,11 +25,11 @@ from hankpdf.cli.main import main
 )
 @pytest.mark.parametrize("bad", ["0", "-1", "-100"])
 def test_timeout_flag_rejects_non_positive(flag: str, bad: str) -> None:
-    """Argparse must reject with SystemExit(2), not accept and fail later."""
+    """Argparse must reject with SystemExit(40), not accept and fail later."""
     with pytest.raises(SystemExit) as ex:
         main(["/dev/null", "-o", "/tmp/nope.pdf", flag, bad])
-    # argparse exits with 2 on usage errors
-    assert ex.value.code == 2
+    # CLI usage errors exit with 40
+    assert ex.value.code == 40
 
 
 @pytest.mark.parametrize(
@@ -37,10 +37,10 @@ def test_timeout_flag_rejects_non_positive(flag: str, bad: str) -> None:
     ["--per-page-timeout-seconds", "--total-timeout-seconds"],
 )
 def test_timeout_flag_rejects_non_integer(flag: str) -> None:
-    """Argparse must reject non-integer values (e.g., floats) with SystemExit(2)."""
+    """Argparse must reject non-integer values (e.g., floats) with SystemExit(40)."""
     with pytest.raises(SystemExit) as ex:
         main(["/dev/null", "-o", "/tmp/nope.pdf", flag, "not-a-number"])
-    assert ex.value.code == 2
+    assert ex.value.code == 40
 
 
 def test_timeout_flags_accept_positive_int() -> None:

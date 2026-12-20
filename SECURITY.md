@@ -2,52 +2,46 @@
 
 ## Reporting a vulnerability
 
-If you think you've found a security issue in HankPDF, **please do not open a public GitHub issue**. Report it privately:
+**Report security problems privately.** Use [GitHub Security Advisories](https://github.com/hank-ai/hankpdf/security/advisories/new). Do not open a public issue for a security report.
 
-- GitHub Security Advisories (once the repo is public) — preferred: https://github.com/hank-ai/hankpdf/security/advisories/new
-
-We'll acknowledge within 72 hours and aim for a triage decision within a week. Coordinated disclosure preferred.
+We will acknowledge the report within 72 hours. We aim to make a triage decision within a week. We prefer coordinated disclosure.
 
 ## Scope
 
-HankPDF is a local command-line tool. It runs on the user's machine, does not open network sockets during compression, and does not transmit user data anywhere. The security-relevant attack surfaces are:
+HankPDF processes PDF files on the local machine. The compression engine does not send documents over the network.
 
-1. **Parser RCE / memory corruption** via hostile PDF input — the engine runs third-party parsers (pdfium, qpdf, Tesseract, jbig2enc, OpenJPEG, OpenCV). Report anything that escapes our process-level sandbox.
-2. **Silent content loss** — anything that causes the verifier to pass an output whose content does not match the input (e.g. adversarial inputs that bypass the SSIM + OCR-diff gates).
-3. **Privilege or data exfiltration via the engine subprocess** — anything that causes the engine to read or write files outside its designated input / temp / output paths.
+Report problems that cause any of these results.
 
-Out of scope:
-- DoS via deliberately-pathological PDFs that trip our resource caps (SIGKILL on `RLIMIT_AS` exceedance is working as designed).
-- Vulnerabilities in dependencies we've already updated past — report those upstream.
+1. A document causes a parser to corrupt memory or run code.
+2. Verification passes an output that silently loses content.
+3. A process reads or writes files outside the intended input, temporary or output locations.
+
+A job that stops at a configured resource limit is expected behavior. Report defects in obsolete dependencies to their maintainers.
 
 ## Operational assumptions
 
-- The output directory passed via `-o`/`--output-dir` is assumed to be writable only by the running user. On POSIX, partial-write paths use `O_NOFOLLOW` so a pre-placed symlink at the partial path is refused; on Windows the partial path is written without a symlink check (no `O_NOFOLLOW` equivalent without ctypes).
+- Use an output directory that only the running user can modify.
+- Keep the source file. Page selection and compression can retain hidden content. Do not use them for redaction.
+- **A rewritten encrypted document has no output encryption.** Restrict access to the output and its report.
+- Use `--password-file` or `HANKPDF_PASSWORD` for a password. The CLI does not accept a password value on the command line. The application cannot guarantee that it erases all copies from memory.
 
 ## Release integrity
 
-We don't ship platform-native code-signing CA certs. Instead:
+- The PyPI workflow uses trusted publishing when a maintainer publishes a GitHub release.
+- The Docker workflow signs the GHCR image digest with cosign and publishes build provenance and an SPDX software bill of materials. See [image verification](docker/README.md#verifying-the-image).
+- The Windows workflow publishes a SHA-256 file for the jbig2enc binary archive and another for the installer. Use the installer from the tagged release.
 
-- **PyPI** — `pip install hankpdf` uses PyPI's checksum + GitHub OIDC trusted-publishing provenance. The publish workflow is `.github/workflows/release.yml`; it triggers only on a published GitHub Release.
-- **Docker** — `ghcr.io/hank-ai/hankpdf@sha256:…` pins to immutable digests. Every pushed image is signed with cosign (keyless, via GitHub's OIDC issuer) and carries a SLSA v1 build-provenance attestation + SPDX SBOM. Verify via `cosign verify ghcr.io/hank-ai/hankpdf:<tag> --certificate-identity-regexp 'https://github\\.com/hank-ai/hankpdf/\\.github/workflows/docker\\.yml@refs/.+' --certificate-oidc-issuer https://token.actions.githubusercontent.com` and `gh attestation verify oci://ghcr.io/hank-ai/hankpdf:<tag> --owner hank-ai`.
-- **Windows jbig2.exe bundle** — release assets include a SHA-256 sidecar (`jbig2-windows-x64.zip.sha256`) plus SLSA build-provenance attestation. The installer script refuses to install any download whose digest doesn't match the sidecar. The installer script itself is published as a release asset with its own `.sha256`, and users should install via the tagged URL (`releases/download/jbig2-windows-vX.Y.Z/install_jbig2_windows.ps1`) — never the mutable `raw/main/…` URL.
-- **GitHub Releases** — SHA-256 checksums for every asset are published alongside the asset. Image digests appear in the Docker publish workflow summary.
-
-See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for the correlation-ID on-call recovery workflow that ties stderr lines back to structured reports without ever recording plaintext filenames.
+See the [threat model](docs/THREAT_MODEL.md) for the workflow controls and the [troubleshooting guide](docs/TROUBLESHOOTING.md) for local diagnostics.
 
 ## Dependency policy
 
-- Permissive licenses only (Apache-2.0 / BSD / MPL-2.0 / MIT).
-- Floor-pinned versions for known-critical deps:
-  - qpdf ≥ 11.6.3 (pre-11.6.3 has a silent character-drop bug, qpdf #1050)
-  - OpenJPEG ≥ 2.5.4 (CVE-2025-54874 OOB heap write in ≤2.5.3)
-  - Tesseract 5.x with pinned tessdata pack SHA-256
-- Weekly CVE-scan job; Dependabot PRs auto-merged after CI green for non-breaking bumps.
+- Use permissively licensed dependencies in the product. The project also accepts MPL-2.0.
+- The runtime checks minimum versions for libqpdf (11.6.3), OpenJPEG (2.5.4) and Tesseract (5.0.0). See [native dependencies](docs/NATIVE_DEPS.md) for details.
+- Dependabot proposes updates. Review the code and the test results before merging changes.
 
-## Attack surface we explicitly mitigate
+## Processing controls
 
-- **Hostile PDF parsing** — every invocation runs in a child subprocess with `RLIMIT_AS`, `RLIMIT_CPU`, and wall-clock watchdog. Docker image adds non-root user, read-only rootfs, and a baked seccomp profile.
-- **JBIG2 decoder** — we never re-decode existing `/JBIG2Decode` streams outside the sandbox (per the ForcedEntry / CVE-2021-30860 attack class).
-- **Digital signatures** — refuse-by-default policy; explicit opt-in flag (`--allow-signed-invalidation`) for regular signatures, separate stricter flag (`--allow-certified-invalidation`) for certifying signatures.
-- **Decompression bombs** — `PIL.Image.MAX_IMAGE_PIXELS` set explicitly; exceeds → structured refusal with exit 16.
-- **Password leakage** — passwords never on argv (ps-visible). `--password-file` or `HANKPDF_PASSWORD` env var only; held in a buffer zeroed on exit; `PR_SET_DUMPABLE=0` on Linux.
+- The default configuration isolates the structure probe and page rendering in child processes. Some document operations run in the parent. Check the report for warnings about unavailable controls.
+- The Docker image uses a non-root account. Configure container isolation and resource limits on the host.
+- HankPDF encodes bitonal masks with lossless generic JBIG2 regions. Pillow applies a pixel limit to decoded images.
+- To rewrite a signed PDF, grant explicit permission with `--allow-signed-invalidation`. Certified PDFs have a separate `--allow-certified-invalidation` option.

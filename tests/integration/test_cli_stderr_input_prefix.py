@@ -1,13 +1,9 @@
-"""Regression: every CLI stderr summary line carries the redacted input name.
-
-Reviewer C: batch scripts tee stderr from multiple concurrent jobs to a
-single log file. Without the input-filename prefix, a summary line like
-"[hankpdf] wrote 12 chunks …" had no reference to *which* input it belonged
-to. Now every stderr line is prefixed with the redacted input name per
-THREAT_MODEL.md §5 (sha1-prefix + tail).
-"""
+"""Check the redacted file label on stderr and the plain label for stdin."""
 
 from __future__ import annotations
+
+import io
+import sys
 
 import pikepdf
 import pytest
@@ -75,21 +71,11 @@ def test_stderr_stdin_input_has_plain_prefix(
     monkeypatch,  # type: ignore[no-untyped-def]
     capsys,  # type: ignore[no-untyped-def]
 ) -> None:
-    """stdin input (-) has no filename to redact; the plain '[hankpdf] '
-    prefix is acceptable — no empty hash."""
+    """A stream has no file name to redact."""
     in_path = _make_pdf(tmp_path)
     out_path = tmp_path / "out.pdf"
-
-    class _StdinBytes:
-        @property
-        def buffer(self):  # type: ignore[no-untyped-def]
-            return _inner
-
-    _inner = type("_I", (), {"read": lambda self: in_path.read_bytes()})()
-
-    import sys as _sys
-
-    monkeypatch.setattr(_sys, "stdin", _StdinBytes())  # type: ignore[arg-type]
+    stdin = io.TextIOWrapper(io.BytesIO(in_path.read_bytes()))
+    monkeypatch.setattr(sys, "stdin", stdin)
 
     rc = main(["-", "-o", str(out_path)])
     assert rc == 0, f"rc={rc}"

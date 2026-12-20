@@ -11,31 +11,17 @@ but W-STALE-CHUNK-FILES is a correctness warning and must fire regardless.
 
 from __future__ import annotations
 
-import pikepdf
 import pytest
 
 from hankpdf.cli.main import main
 
 
 def _make_pdf(tmp_path, n_pages: int = 2):  # type: ignore[no-untyped-def]
-    pdf = pikepdf.new()
-    for _ in range(n_pages):
-        page = pdf.add_blank_page(page_size=(612, 792))
-        img = pdf.make_stream(
-            b"\x00" * 2048,
-            Type=pikepdf.Name.XObject,
-            Subtype=pikepdf.Name.Image,
-            Width=10,
-            Height=10,
-            BitsPerComponent=8,
-            ColorSpace=pikepdf.Name.DeviceRGB,
-            Filter=pikepdf.Name.FlateDecode,
-        )
-        page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=img))
-        page.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n")
-    p = tmp_path / "in.pdf"
-    pdf.save(p)
-    return p
+    from tests.product_fixtures import native_document
+
+    path = tmp_path / "in.pdf"
+    path.write_bytes(native_document(n_pages))
+    return path
 
 
 @pytest.mark.integration
@@ -57,7 +43,7 @@ def test_stale_chunks_warning_not_silenced_by_quiet(
             "-o",
             str(out_path),
             "--max-output-mb",
-            "0.005",
+            "0.0005",
             "--accept-drift",
             "--min-ratio",
             "0",

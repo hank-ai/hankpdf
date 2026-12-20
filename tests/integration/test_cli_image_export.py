@@ -95,19 +95,12 @@ def test_image_export_empty_pages_spec_exits_usage_error(tmp_path, capsys) -> No
 
 @pytest.mark.integration
 def test_image_export_rejects_excessive_dpi(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    """--image-dpi 5000 on a standard letter page would produce a
-    42000x54000 RGB buffer (~6 GB). Refuse before allocating.
-
-    argparse calls sys.exit(2) when a type validator raises
-    ArgumentTypeError, so we expect SystemExit with code 2.
-    """
+    """An unsupported DPI must receive the CLI usage exit code."""
     in_path = _make_pdf(tmp_path, n_pages=1)
     out_path = tmp_path / "out.jpg"
     with pytest.raises(SystemExit) as exc_info:
         main([str(in_path), "-o", str(out_path), "--image-dpi", "5000"])
-    assert exc_info.value.code == 2, (
-        f"expected SystemExit(2) from argparse, got {exc_info.value.code}"
-    )
+    assert exc_info.value.code == 40
 
 
 @pytest.mark.integration
@@ -274,17 +267,16 @@ def test_image_export_partial_failure_emits_summary(tmp_path, capsys, monkeypatc
     in_path = _make_pdf(tmp_path, n_pages=5)
     out_path = tmp_path / "out.jpg"
 
-    # Monkeypatch rasterize_page to fail on page index 2 (1-indexed page 3).
-    original = ie.rasterize_page
+    original = ie._export_page_job
+    monkeypatch.setenv("HANKPDF_INLINE_BELOW_PAGES", "6")
 
-    def flaky(pdf_bytes, *, page_index, dpi, **_kwargs):  # type: ignore[no-untyped-def]
-        if page_index == 2:
-            msg = "synthetic pdfium failure on page 3"
+    def flaky(slice_pdf, render_index, size, original_index, *args):
+        if original_index == 2:
+            msg = "synthetic export failure"
             raise RuntimeError(msg)
-        return original(pdf_bytes, page_index=page_index, dpi=dpi)
+        return original(slice_pdf, render_index, size, original_index, *args)
 
-    monkeypatch.setattr(ie, "rasterize_page", flaky)
-
+    monkeypatch.setattr(ie, "_export_page_job", flaky)
     rc = main([str(in_path), "-o", str(out_path)])
     assert rc not in {0, 1}, f"expected structured non-0/1 exit code, got {rc}"
     err = capsys.readouterr().err

@@ -10,6 +10,7 @@ about 96 MB).
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import io
 import secrets
@@ -133,10 +134,14 @@ def test_native_text_extraction_does_not_keep_the_document(
     assert _retained_after(_CALLS, words, big_pdf) < len(big_pdf)
 
 
-def test_image_export_page_size_does_not_keep_the_document(
+def test_image_export_slicing_releases_the_document(
     big_pdf: bytes, no_cycle_collector: None
 ) -> None:
     def size(data: bytes) -> None:
-        assert image_export._page_size_points(data, 1) == (200.0, 200.0)
+        with contextlib.closing(image_export._page_slices(data, [1], None)) as slices:
+            slice_pdf, index, size_pt = next(slices)
+            assert slice_pdf
+            assert index == 0
+            assert size_pt == (200.0, 200.0)
 
     assert _retained_after(_CALLS, size, big_pdf) < len(big_pdf)

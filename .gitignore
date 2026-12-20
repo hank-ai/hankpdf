@@ -49,5 +49,17 @@ tests/fixtures/smoke_*.pdf
 *.pdf.bak
 scratch/
 
+# Logs of scripts/local-ci.sh
+.local-ci/
+
 # Git worktrees
 .worktrees/
+
+# Secrets and credentials (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.pypirc

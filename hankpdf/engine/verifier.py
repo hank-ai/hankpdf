@@ -205,7 +205,7 @@ class _VerifierAggregator:
 
     def merge(
         self,
-        page_idx: int,
+        page_number: int,
         verdict: PageVerdict,
         *,
         lev_ceiling: float | None = None,  # noqa: ARG002 — reserved for per-page threshold reporting
@@ -223,7 +223,7 @@ class _VerifierAggregator:
             self._color_preserved = False
             self._n_color_loss += 1
         if not verdict.passed:
-            self._failing_pages.append(page_idx)
+            self._failing_pages.append(page_number)
 
     def failure_summary(self) -> str:
         """Human-readable breakdown of which gates tripped. Empty if clean."""

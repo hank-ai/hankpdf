@@ -28,18 +28,31 @@ CliWarningCode = Literal[
     "W-MAX-OUTPUT-MB-STDOUT",
     "W-OUTPUT-FORMAT-EXTENSION-OVERRIDE",
     "W-CHUNKS-EXCEED-CAP",
+    "W-CHUNK-CLEANUP-FAILED",
     "W-STALE-CHUNK-FILES",
     "W-SINGLE-CHUNK-OVERSIZE",
+    "W-CHUNK-LINKS-REMOVED",
+    "W-CHUNK-STRUCTURE-REMOVED",
+    "W-CHUNK-RESOURCES-KEPT",
     "W-VERIFIER-SKIPPED",
     "W-VERIFIER-FAILED",
     "W-IMAGE-EXPORT-PARTIAL-FAILURE",
-    "W-CHUNK-WRITE-PARTIAL-FAILURE",
     # 0.3.0:
     "W-PASSTHROUGH-SIGNED",
     "W-MEM-RSS-WATCHDOG",
     "W-CAPS-UNAVAILABLE",
     "W-CAPS-FAILED",
     "W-WATCHDOG-DIED",
+    # 2026-11-12: compress() ran the pages in the calling process because
+    # no worker process could start on this host.
+    "W-WORKER-PROCESS-UNAVAILABLE",
+    # 2026-11-12: the correlation sidecar could not be written.
+    "W-SIDECAR-WRITE-FAILED",
+    # 2026-11-12: the chunks of an encrypted output are not encrypted.
+    "W-OUTPUT-NOT-ENCRYPTED",
+    # 2026-11-12: the output directory cannot be listed, so the CLI could not
+    # look for stale files of an earlier run.
+    "W-STALE-CHECK-FAILED",
 ]
 
 # Refusal / failure error codes. These tag the `[hankpdf] error` lines so
@@ -65,6 +78,11 @@ CliErrorCode = Literal[
     "E-ENV-MISSING",
     "E-MEM-CAP",
     "E-HOST-RESOURCE",
+    # 0.4.x: every failed output write (single file, chunk, image page).
+    "E-OUTPUT-WRITE",
+    # 2026-11-12: every usage error (exit 40, and the exit 2
+    # of the argument parser).
+    "E-USAGE",
 ]
 
 WARN_PREFIX: Final = "[hankpdf] warning"
@@ -89,6 +107,19 @@ def _corr_suffix() -> str:
     return f" corr={cid[:8]}"
 
 
+def one_line(message: str) -> str:
+    """Return ``message`` on one line: its non-empty lines, stripped, joined by a space.
+
+    A stderr line of the CLI is one line, so a grep for its code finds all
+    of it. A message with line breaks (the drift summary of
+    ``ContentDriftError``, for example) would give lines with no prefix.
+
+    >>> one_line("content drift on pages [1].\\n\\n1/1 pages failed\\n")
+    'content drift on pages [1]. 1/1 pages failed'
+    """
+    return " ".join(part.strip() for part in message.splitlines() if part.strip())
+
+
 def emit(
     code: CliWarningCode,
     message: str,
@@ -108,10 +139,12 @@ def emit(
     ``input_name`` (optional) prefixes the redacted filename so a batch
     script teeing all stderr to one log file can tell which input a line
     refers to. Redacted via :func:`hankpdf.utils.log.redact_filename`
-    (sha1 prefix + last 8 chars) per THREAT_MODEL.md §5. When None the
+    (a hash prefix and the file type, no character of the name) per THREAT_MODEL.md §5. When None the
     filename prefix is omitted (programmatic stdin inputs, --doctor).
+
+    The line is always one line (:func:`one_line`).
     """
-    tagged = f"[{code}]: {message}"
+    tagged = f"[{code}]: {one_line(message)}"
     corr = _corr_suffix()
     if input_name is None:
         return f"{WARN_PREFIX}{corr} {tagged}"
@@ -130,8 +163,9 @@ def emit_error(
     Same shape as :func:`emit`, but uses the ``error`` noun-phrase rather
     than ``warning``. Accepts both ``W-*-PARTIAL-FAILURE`` codes (where
     a job was partially completed) and ``E-*`` refusal/timeout codes.
+    The line is always one line (:func:`one_line`).
     """
-    tagged = f"[{code}]: {message}"
+    tagged = f"[{code}]: {one_line(message)}"
     corr = _corr_suffix()
     if input_name is None:
         return f"{ERROR_PREFIX}{corr} {tagged}"

@@ -18,26 +18,11 @@ from hankpdf.cli.warning_codes import CliErrorCode, CliWarningCode
 
 
 def _make_pdf(tmp_path, n_pages: int = 2):  # type: ignore[no-untyped-def]
-    """Minimal N-page PDF. Each page 612x792 (US Letter), image XObject
-    attached so the per-page MRC gate doesn't whole-doc-passthrough."""
-    pdf = pikepdf.new()
-    for _ in range(n_pages):
-        page = pdf.add_blank_page(page_size=(612, 792))
-        img = pdf.make_stream(
-            b"\x00" * 2048,
-            Type=pikepdf.Name.XObject,
-            Subtype=pikepdf.Name.Image,
-            Width=10,
-            Height=10,
-            BitsPerComponent=8,
-            ColorSpace=pikepdf.Name.DeviceRGB,
-            Filter=pikepdf.Name.FlateDecode,
-        )
-        page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=img))
-        page.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n")
-    p = tmp_path / "in.pdf"
-    pdf.save(p)
-    return p
+    from tests.product_fixtures import native_document
+
+    path = tmp_path / "in.pdf"
+    path.write_bytes(native_document(n_pages))
+    return path
 
 
 def _assert_code(code: CliWarningCode, text: str) -> None:
@@ -89,7 +74,7 @@ def test_w_output_format_extension_override(tmp_path, capsys) -> None:  # type: 
 @pytest.mark.integration
 def test_w_chunks_exceed_cap(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     """Oversize single-page chunk in multi-chunk mode → W-CHUNKS-EXCEED-CAP."""
-    # 3 pages, tiny 0.005 MB cap — every page ends up its own chunk, and
+    # 3 pages, tiny 0.0005 MB cap — every page ends up its own chunk, and
     # most (or all) exceed the cap since realistic pages are ~5-15 KB.
     in_path = _make_pdf(tmp_path, n_pages=3)
     out_path = tmp_path / "smol.pdf"
@@ -99,7 +84,7 @@ def test_w_chunks_exceed_cap(tmp_path, capsys) -> None:  # type: ignore[no-untyp
             "-o",
             str(out_path),
             "--max-output-mb",
-            "0.005",
+            "0.0005",
             "--accept-drift",
             "--min-ratio",
             "0",
@@ -128,7 +113,7 @@ def test_w_stale_chunk_files(tmp_path, capsys) -> None:  # type: ignore[no-untyp
             "-o",
             str(out_path),
             "--max-output-mb",
-            "0.005",
+            "0.0005",
             "--accept-drift",
             "--min-ratio",
             "0",
@@ -161,6 +146,9 @@ def test_w_max_output_mb_stdout(tmp_path, monkeypatch) -> None:  # type: ignore[
     class _FakeStdout:
         buffer = fake_stdout
 
+        def flush(self):
+            self.buffer.flush()
+
     import io as _io
     import sys as _sys
 
@@ -185,6 +173,8 @@ def test_w_max_output_mb_stdout(tmp_path, monkeypatch) -> None:  # type: ignore[
     assert rc == 0, f"rc={rc}"
     err = fake_stderr.getvalue()
     _assert_code("W-MAX-OUTPUT-MB-STDOUT", err)
+    with pikepdf.open(io.BytesIO(fake_stdout.getvalue())) as out:
+        assert len(out.pages) == 2
 
 
 # ---------- refusal error codes (E-*) ----------

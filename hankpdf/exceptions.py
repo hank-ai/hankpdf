@@ -2,7 +2,9 @@
 
 This file is the source of truth for the exception tree documented in
 ``docs/SPEC.md`` §1.1 and §7.1. All errors visible at the public API surface
-derive from :class:`CompressError`.
+derive from :class:`CompressError`, with one exception:
+:class:`OptionConflictError` is a ``ValueError``, because it is an error of
+the call, not of the document or of the run.
 """
 
 from __future__ import annotations
@@ -10,6 +12,23 @@ from __future__ import annotations
 
 class CompressError(Exception):
     """Base class for every error HankPDF raises from its public API."""
+
+
+class OptionConflictError(ValueError):
+    """The options of the call contradict each other, or contradict the input.
+
+    Two cases raise it:
+
+    - ``CompressOptions`` gets ``preserve_signatures`` and
+      ``allow_signed_invalidation`` together.
+    - ``compress()`` gets a page selection that leaves pages out, for a signed
+      input whose signature the options keep. The signed input would come
+      back byte for byte, with every page.
+
+    It is a ``ValueError`` and not a :class:`CompressError`: the caller must
+    change the call. The CLI maps it to exit code 40 (usage). Any other
+    ``ValueError`` from the engine is a fault and is not changed.
+    """
 
 
 class EncryptedPDFError(CompressError):
@@ -64,11 +83,11 @@ class EnvironmentError(CompressError):  # noqa: A001 — this is our own subclas
 class OcrTimeoutError(CompressError):
     """Tesseract subprocess exceeded the configured per-page timeout.
 
-    Raised by :func:`hankpdf.engine.ocr.tesseract_word_boxes` when
-    ``pytesseract`` propagates a :class:`subprocess.TimeoutExpired`. The
-    subprocess is already killed by the time we see this; the exception
-    lets callers distinguish "we killed it" from "tesseract crashed"
-    (which surfaces as ``pytesseract.TesseractError``).
+    Raised by :func:`hankpdf.engine.ocr.tesseract_word_boxes` when the
+    wait on the tesseract child reaches the timeout. The child and its
+    process group are already killed when this is raised. The exception
+    lets callers tell "we killed it" from "tesseract crashed" (a
+    :class:`CompressError` that holds the exit code).
     """
 
 

@@ -22,22 +22,35 @@ class PerPageGateResult:
     """Outcome of the per-page MRC gate.
 
     Fields:
-        mrc_worthy: per-page bool. True → run MRC; False → verbatim copy.
-        whole_doc_passthrough: True iff no page met the threshold AND
-            no override (re_ocr / strip_text_layer / legal_codec_profile /
-            verify) forces the full pipeline. Caller returns input bytes
-            unchanged when this is set.
-        warnings: structured warning codes the caller can surface. Today
-            the gate only emits ``passthrough-no-image-content`` for the
-            whole-doc-passthrough path; the partial-passthrough
-            ``pages-skipped-verbatim-N`` warning is appended by the
-            caller after worker dispatch (it depends on which workers
-            actually emitted verbatim verdicts, not just gate flags).
+        mrc_worthy: per-page bool. True → MRC-worthy; False → the page
+            takes the in-place path (hankpdf.engine.inplace).
+
+    The gate emits no warning. When no page meets the threshold, every page
+    takes the in-place path and the min_ratio floor decides; there is no
+    whole-document shortcut and no ``passthrough-no-image-content`` code
+    any more. The caller appends ``pages-skipped-verbatim-N`` after worker
+    dispatch, from the pages that actually stayed verbatim.
     """
 
     mrc_worthy: tuple[bool, ...]
-    whole_doc_passthrough: bool
-    warnings: tuple[str, ...]
+
+
+def rasterize_requested(options: CompressOptions) -> bool:
+    """Return True when a user flag asks for every page to be rebuilt.
+
+    These flags are orders about the output, and they win over the rule
+    that a page with visible text or vector content is never rasterized:
+      --strip-text-layer  → the output carries no searchable text;
+      --re-ocr            → the text layer comes from Tesseract;
+      --force-monochrome  → the output carries no colour;
+      --legal-mode        → every page is re-encoded with the archival codec.
+    """
+    return bool(
+        options.re_ocr
+        or options.strip_text_layer
+        or options.force_monochrome
+        or options.legal_codec_profile
+    )
 
 
 def _force_full_pipeline(options: CompressOptions) -> bool:
@@ -51,17 +64,13 @@ def _force_full_pipeline(options: CompressOptions) -> bool:
       --legal-mode        → CCITT G4 archival profile re-encodes every page;
                             verbatim copy would defeat the legal codec
                             guarantee.
+      --force-monochrome  → every page is rebuilt without colour.
       --verify (skip_verify=False) → verbatim pages would feed synthetic
                             PageVerdict values into _VerifierAggregator
                             and pollute the aggregate ssim/lev/digit
                             metrics on partial-passthrough runs.
     """
-    return bool(
-        options.re_ocr
-        or options.strip_text_layer
-        or options.legal_codec_profile
-        or not options.skip_verify
-    )
+    return rasterize_requested(options) or not options.skip_verify
 
 
 def run_per_page_gate(
@@ -69,23 +78,17 @@ def run_per_page_gate(
     triage: TriageReport,
     options: CompressOptions,
 ) -> PerPageGateResult:
-    """Score pages, decide passthrough vs MRC, return the gate result.
+    """Score pages and return which pages are MRC-worthy.
 
     The caller threads ``mrc_worthy`` into ``_WorkerInput.mrc_worthy``
-    per page. If ``whole_doc_passthrough`` is True, the caller emits the
-    ``passthrough-no-image-content`` warning and returns input bytes
-    unchanged.
+    per page.
 
     Note: ``score_pages_for_mrc`` takes raw bytes and re-opens via
     pikepdf internally. Reusing the caller's already-open Pdf would be
     a different refactor; staying byte-based preserves call semantics.
     """
     if _force_full_pipeline(options):
-        return PerPageGateResult(
-            mrc_worthy=tuple([True] * triage.pages),
-            whole_doc_passthrough=False,
-            warnings=(),
-        )
+        return PerPageGateResult(mrc_worthy=tuple([True] * triage.pages))
 
     flags = score_pages_for_mrc(
         input_data,
@@ -101,18 +104,4 @@ def run_per_page_gate(
     if len(flags) != triage.pages:
         flags = (list(flags) + [True] * triage.pages)[: triage.pages]
 
-    if not any(flags):
-        return PerPageGateResult(
-            mrc_worthy=tuple(flags),
-            whole_doc_passthrough=True,
-            warnings=("passthrough-no-image-content",),
-        )
-
-    # Partial passthrough: don't emit pages-skipped-verbatim-N here.
-    # The caller appends that warning later, after worker dispatch,
-    # using the actual _verbatim_pages set (post-worker-execution).
-    return PerPageGateResult(
-        mrc_worthy=tuple(flags),
-        whole_doc_passthrough=False,
-        warnings=(),
-    )
+    return PerPageGateResult(mrc_worthy=tuple(flags))

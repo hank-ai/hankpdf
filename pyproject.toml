@@ -41,12 +41,11 @@ classifiers = [
 dependencies = [
     "pypdfium2>=5.7.1",
     "pikepdf>=10.5.1",
-    "Pillow>=12.2.0",
+    "Pillow>=13.0.0",
     "numpy>=2.4.0",
     "opencv-python-headless>=4.13.0",
     "scikit-image>=0.26.0",
     "psutil>=5.9,<8",
-    "pytesseract>=0.3.13",
     "tqdm>=4.67",
 ]
 
@@ -71,6 +70,7 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "pre-commit>=4.0",
+    "pytesseract>=0.3.13",  # the OCR parity test only; hankpdf does not import it
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -205,7 +205,6 @@ plugins = []
 module = [
     "pypdfium2.*",
     "pikepdf.*",
-    "pytesseract.*",
     "cv2.*",
     "skimage.*",
     "psutil",
@@ -240,6 +239,23 @@ ignore_errors = true
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+# tests/corpus/_cache holds downloaded corpus files and the comparator
+# environments of scripts/bench_competitors.py (a source archive of another
+# hankpdf version with its own tests). pytest must not collect from there.
+# The first entries are the pytest defaults.
+norecursedirs = [
+    ".*",
+    "build",
+    "dist",
+    "CVS",
+    "_darcs",
+    "{arch}",
+    "*.egg",
+    "venv",
+    "node_modules",
+    "_cache",
+    "_generated",
+]
 addopts = [
     "-ra",
     "--strict-markers",

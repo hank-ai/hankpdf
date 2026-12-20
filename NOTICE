@@ -59,6 +59,10 @@ Pillow (HPND / MIT-CMU)
     Copyright Fredrik Lundh and contributors; Jeffrey A. Clark (Alex)
     and contributors.
 
-pytesseract (Apache-2.0)
-    https://github.com/madmaze/pytesseract
+Unicode Character Database, BidiMirroring.txt 18.0.0 (Unicode License v3)
+    https://www.unicode.org/license.txt
+    Copyright (c) 1991-2026 Unicode, Inc.
+    The Bidi_Mirroring_Glyph pairs are a table in hankpdf/engine/bidi_visual.py.
+    Permission is granted to use, copy, modify and distribute the data files,
+    provided that this copyright and permission notice appears with them.
 ------------------------------------------------------------------------

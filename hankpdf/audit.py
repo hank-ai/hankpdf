@@ -13,10 +13,12 @@ wasted work when the answers won't change between reports.
 from __future__ import annotations
 
 import platform
-import shutil
 import subprocess
 from functools import lru_cache
 
+from hankpdf._binaries import child_env, find_binary
+from hankpdf._child import run_child
+from hankpdf._scratch import scratch_dir
 from hankpdf._version import __version__, build_info
 from hankpdf.types import BuildInfo
 
@@ -26,28 +28,40 @@ _PROBE_TIMEOUT_SEC = 5
 def _probe_tool_version(binary: str) -> str:
     """Run `<binary> --version` with a short timeout.
 
+    The program is found with :func:`hankpdf._binaries.find_binary`
+    (absolute PATH directories only) and run by its absolute path.
+
     Returns the first line of output, or "?" if the binary is missing /
     times out / exits unparseably. Never raises — BuildInfo must be
     constructable even on a machine where qpdf has been uninstalled
     between CLI startup and report emission.
     """
-    resolved = shutil.which(binary)
+    resolved = find_binary(binary)
     if resolved is None:
         return "?"
     try:
-        out = subprocess.run(  # noqa: S603 — fixed arg0, no shell
-            [resolved, "--version"],
-            capture_output=True,
-            check=False,
-            timeout=_PROBE_TIMEOUT_SEC,
-            text=True,
-        )
+        # In a new scratch directory of ours, never the user's current directory.
+        with scratch_dir() as workdir:
+            out = run_child(
+                [resolved, "--version"],
+                cwd=workdir,
+                timeout=_PROBE_TIMEOUT_SEC,
+                env=child_env(),
+            )
     except (subprocess.TimeoutExpired, OSError):
         return "?"
-    first = (out.stdout or out.stderr).splitlines()[:1]
+    first = (out.stdout or out.stderr).decode("utf-8", errors="replace").splitlines()[:1]
     if not first:
         return "?"
     return first[0].strip() or "?"
+
+
+def _libqpdf_label() -> str:
+    """Return "libqpdf <version>" of the library that pikepdf loaded, or "?"."""
+    import pikepdf  # noqa: PLC0415 - kept out of the import of this module
+
+    version = getattr(pikepdf, "__libqpdf_version__", None)
+    return "?" if not version else f"libqpdf {version}"
 
 
 @lru_cache(maxsize=1)
@@ -70,7 +84,9 @@ def resolve_build_info() -> BuildInfo:
         git_sha=_get("git_sha", "?"),
         build_date=_get("build_date", "?"),
         jbig2enc_commit=_get("jbig2enc_commit", "?"),
-        qpdf_version=_get("qpdf_version", _probe_tool_version("qpdf")),
+        # The libqpdf that wrote the output (pikepdf's), not the qpdf program
+        # on PATH, which the engine never runs.
+        qpdf_version=_get("qpdf_version", _libqpdf_label()),
         tesseract_version=_get(
             "tesseract_version",
             _probe_tool_version("tesseract"),

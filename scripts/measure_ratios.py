@@ -5,18 +5,18 @@ Usage:
     uv run python scripts/measure_ratios.py <input-dir> [--force-monochrome]
 
 Emits a markdown table to stdout. Exits 0 on success (even if some files
-are refused by CompressError — those are valid outcomes). Exits 1 if any
+are refused by CompressError, those are valid outcomes). Exits 1 if any
 UNEXPECTED exception was raised, with a banner in the output.
 
-Filenames are shown as ``<sha1(basename)[:8]>…<basename[-8:]>`` per SPEC
-§9.2 log-redaction policy. Unicode filenames (NFC/NFD, emoji) are
-normalized to NFC before display (SPEC §4 unicode-filename row).
+Filenames go through ``hankpdf.utils.log.redact_filename`` (a hash and the
+file type, no character of the name), per the SPEC local logging
+policy. Unicode filenames (NFC/NFD, emoji) are normalized to NFC before
+the hash (SPEC §4 unicode-filename row).
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sys
 import unicodedata
 from pathlib import Path
@@ -24,21 +24,17 @@ from pathlib import Path
 import pikepdf
 
 from hankpdf import CompressError, CompressOptions, compress
-
-_NAME_TAIL_LEN = 8
+from hankpdf.utils.log import redact_filename
 
 
 def _redact(name: str) -> str:
-    normed = unicodedata.normalize("NFC", name)
-    digest = hashlib.sha1(normed.encode("utf-8")).hexdigest()
-    tail = normed[-_NAME_TAIL_LEN:] if len(normed) > _NAME_TAIL_LEN else normed
-    return f"{digest[:_NAME_TAIL_LEN]}…{tail}"
+    return redact_filename(unicodedata.normalize("NFC", name))
 
 
 def run(input_dir: Path, *, force_monochrome: bool) -> int:
     pdfs = sorted(p for p in input_dir.glob("*.pdf") if p.is_file())
     if not pdfs:
-        print(f"no PDFs found in {input_dir}", file=sys.stderr)
+        print("no PDFs found in the input directory", file=sys.stderr)
         return 2
 
     opts = CompressOptions(force_monochrome=force_monochrome)
@@ -60,17 +56,19 @@ def run(input_dir: Path, *, force_monochrome: bool) -> int:
             _, report = compress(data, options=opts)
         except CompressError as e:
             n_refused += 1
-            print(f"| {label} | {len(data):,} | — | — | — | — | REFUSED: {type(e).__name__} |")
+            print(
+                f"| {label} | {len(data):,} | n/a | n/a | n/a | n/a | REFUSED: {type(e).__name__} |"
+            )
             continue
-        except pikepdf.PdfError as e:
+        except pikepdf.PdfError:
             n_refused += 1
-            print(f"| {label} | {len(data):,} | — | — | — | — | CORRUPT: {e} |")
+            print(f"| {label} | {len(data):,} | n/a | n/a | n/a | n/a | CORRUPT PDF |")
             continue
         except Exception as e:
             n_crashed += 1
             print(
-                f"| {label} | {len(data):,} | — | — | — | — | "
-                f"*** CRASH: {type(e).__name__}: {e} *** |",
+                f"| {label} | {len(data):,} | n/a | n/a | n/a | n/a | "
+                f"*** CRASH: {type(e).__name__} *** |",
             )
             continue
         n_ok += 1
@@ -84,14 +82,14 @@ def run(input_dir: Path, *, force_monochrome: bool) -> int:
 
     print()
     if n_crashed > 0:
-        print(f"**⚠ {n_crashed} CRASHES** — these are bugs, not refusals. Ratio totals omitted.")
+        print(f"**⚠ {n_crashed} CRASHES**, these are bugs, not refusals. Ratio totals omitted.")
         return 1
 
     if total_in > 0:
         print(
             f"| **TOTAL ({n_ok} ok, {n_refused} refused)** | "
             f"**{total_in:,}** | **{total_out:,}** | "
-            f"**{total_in / max(1, total_out):.2f}x** | — | — | — |",
+            f"**{total_in / max(1, total_out):.2f}x** | n/a | n/a | n/a |",
         )
     return 0
 

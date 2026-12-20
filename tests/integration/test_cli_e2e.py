@@ -144,10 +144,7 @@ def _make_mixed_pdf(tmp_path) -> object:  # type: ignore[no-untyped-def]
 
 @pytest.mark.integration
 def test_cli_force_monochrome_flag_routes_through_options(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    """--force-monochrome on the CLI must reach CompressOptions and cause the
-    MRC background to be encoded in DeviceGray (not DeviceRGB). On already-gray
-    fixtures the bytes may be identical; the colorspace change is the gate.
-    """
+    """The option turns a visible colour mark to grayscale in the rendered output."""
     in_path = _make_mixed_pdf(tmp_path)
     out_default = tmp_path / "default.pdf"
     out_mono = tmp_path / "mono.pdf"
@@ -157,18 +154,17 @@ def test_cli_force_monochrome_flag_routes_through_options(tmp_path) -> None:  # 
     rc2 = main([str(in_path), "-o", str(out_mono), "--mode", "fast", "--force-monochrome"])
     assert rc2 == 0
 
-    # Inspect /BG colorspace in each output
-    def _bg_colorspace(p) -> str:  # type: ignore[no-untyped-def]
-        with pikepdf.open(p) as pdf:
-            xobj = pdf.pages[0].Resources.XObject
-            # Find whichever key is the bg image (MRC: /BG; PHOTO_ONLY: /IM)
-            for k in ("/BG", "/IM"):
-                if k in xobj:
-                    return str(xobj[k].stream_dict.get("/ColorSpace"))
-            return "?"
+    import numpy as np
 
-    assert _bg_colorspace(out_default) == "/DeviceRGB"
-    assert _bg_colorspace(out_mono) == "/DeviceGray"
+    from hankpdf.engine.rasterize import rasterize_page
+
+    def max_colour_spread(path) -> float:
+        image = rasterize_page(path.read_bytes(), page_index=0, dpi=72)
+        channels = np.asarray(image.convert("RGB"), dtype=np.int16)
+        return float(np.ptp(channels, axis=2).max())
+
+    assert max_colour_spread(out_default) > 30
+    assert max_colour_spread(out_mono) == 0
 
 
 def test_cli_doctor_reports_jpeg2000_and_jbig2(capsys) -> None:  # type: ignore[no-untyped-def]
