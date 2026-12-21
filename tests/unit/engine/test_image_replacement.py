@@ -81,6 +81,50 @@ def test_rotated_cmyk_gradient_preserves_ink_samples_mask_and_overprint() -> Non
         assert image.SMask.read_bytes() == mask.tobytes()
 
 
+def test_filtered_cmyk_does_not_make_a_lossy_resize_eligible() -> None:
+    # At 400 DPI the resize averages away one-level black and mask detail.
+    # Plain Flate cannot beat this source. It already uses the PNG Sub filter.
+    side = 1024
+    y, x = np.indices((side, side), dtype=np.uint16)
+    inks = np.stack(
+        [np.minimum(x % 512, 511 - x % 512), y // 4, np.zeros_like(x), x % 2], axis=2
+    ).astype(np.uint8)
+    mask = (254 + x % 2).astype(np.uint8)
+    rows = np.ones((side, 1 + 4 * side), dtype=np.uint8)
+    delta = rows[:, 1:].reshape(inks.shape)
+    delta[:, 0] = inks[:, 0]
+    delta[:, 1:] = inks[:, 1:] - inks[:, :-1]
+    with pikepdf.new() as pdf:
+        image = pdf.make_stream(
+            zlib.compress(rows.tobytes(), 1),
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=side,
+            Height=side,
+            BitsPerComponent=8,
+            ColorSpace=pikepdf.Name.DeviceCMYK,
+            Filter=pikepdf.Name.FlateDecode,
+            DecodeParms=pikepdf.Dictionary(
+                Predictor=15, Colors=4, Columns=side, BitsPerComponent=8
+            ),
+        )
+        image.SMask = _image(pdf, Image.fromarray(mask), pikepdf.Name.DeviceGray)
+        assert image.read_bytes() == inks.tobytes()
+        _place(pdf, image, 184, caption=True)
+        page = pdf.pages[0]
+        page.Contents = pdf.make_stream(
+            b"q 184.32 0 0 184.32 12 16 cm /Picture Do Q BT /F1 14 Tf 12 264 Td (Print) Tj ET"
+        )
+        source = _save(pdf)
+
+    result, _ = compress(source, CompressOptions(max_workers=1))
+    with pikepdf.open(io.BytesIO(result), attempt_recovery=False) as output:
+        saved = output.pages[0].Resources.XObject.Picture
+        assert (saved.Width, saved.Height) == (side, side)
+        assert saved.read_bytes() == inks.tobytes()
+        assert saved.SMask.read_bytes() == mask.tobytes()
+
+
 def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption(
     monkeypatch,
 ) -> None:

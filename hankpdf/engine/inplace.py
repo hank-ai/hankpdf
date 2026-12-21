@@ -1203,10 +1203,14 @@ def _png_idat(image: Image.Image) -> bytes | None:
     return bytes(idat)
 
 
-def _lossless_edit(image: Image.Image, components: int) -> StreamEdit:
-    """Return the smallest lossless Flate stream of ``image``."""
+def _lossless_edit(image: Image.Image, components: int, *, downsampled: bool = False) -> StreamEdit:
+    """Return the smallest eligible lossless Flate stream of ``image``."""
     raw = image.tobytes()
     best = StreamEdit(data=zlib.compress(raw, 9), filter="/FlateDecode")
+    # Keep the existing size test for a reduced CMYK image. A better
+    # predictor must not make a lossy resize of the inks or mask eligible.
+    if image.mode == "CMYK" and downsampled:
+        return best
     if image.mode in ("L", "RGB", "CMYK"):
         if image.mode == "CMYK":
             # Supply four bytes per pixel to the row filter. No colour
@@ -2637,7 +2641,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
             if _ssim(decoded, back) < settings.ssim_floor:
                 size, downsample = (src.width, src.height), False
         reference = decoded.resize(size, _DOWNSAMPLE_FILTER) if downsample else decoded
-        flate = _sized_edit(_lossless_edit(reference, components), size)
+        flate = _sized_edit(_lossless_edit(reference, components, downsampled=downsample), size)
         if is_cmyk:
             forms = [(flate, REPLACE_LOSSLESS_REDEFLATED)]
         else:
