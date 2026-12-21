@@ -1030,7 +1030,8 @@ def _lossless_input(form: InplaceForm) -> InplaceInput:
       1,138 bytes (plain 114,073); quantised to 256 colours it fails the
       guard (mean 0.9434, worst luma tile 0.9181); the smallest JPEG that
       holds the guard is 3,726 bytes.
-    - CMYK: a bar chart (CMYK is never Indexed, quantised or JPEG here).
+    - CMYK: the row filter compresses the bar chart. Shifted rows with
+      a constant black channel compress better without the filter.
 
     The grey and RGB sources store their samples (Flate level 0), so the
     re-encode is smaller than the source.
@@ -1038,7 +1039,10 @@ def _lossless_input(form: InplaceForm) -> InplaceInput:
     channels = {"grey": 1, "cmyk": 4}.get(form.colour or "", 3)
     size = (450, 390)
     if channels == 4:  # noqa: PLR2004 - CMYK
-        return _flate_input(_chart(size, 4))
+        if form.predictor == "png":
+            return _flate_input(_chart(size, 4))
+        rows = _rows_and_ramp(size)
+        return _flate_input(np.dstack((rows, np.zeros_like(rows[:, :, 0]))), level=0)
     if channels == 1 and form.predictor == "none":
         return _flate_input(_sparse_grey(size), level=0)
     if channels == 1:

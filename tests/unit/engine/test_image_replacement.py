@@ -45,6 +45,42 @@ def _save(pdf: pikepdf.Pdf) -> bytes:
     return buffer.getvalue()
 
 
+def test_rotated_cmyk_gradient_preserves_ink_samples_mask_and_overprint() -> None:
+    y, x = np.indices((211, 303))
+    inks = np.stack([x, y, x + y, x // 3 + 2 * y], axis=2).astype(np.uint8)
+    mask = (x ^ y).astype(np.uint8)
+    drawing = b"q /Ink gs 0 210 -150 0 200 10 cm /Picture Do Q"
+    with pikepdf.new() as pdf:
+        image = _image(
+            pdf, Image.frombytes("CMYK", (303, 211), inks.tobytes()), pikepdf.Name.DeviceCMYK
+        )
+        image.SMask = _image(pdf, Image.fromarray(mask), pikepdf.Name.DeviceGray)
+        _place(pdf, image, 210, caption=False)
+        page = pdf.pages[0]
+        page.Resources.ExtGState = pikepdf.Dictionary(
+            Ink=pikepdf.Dictionary(OP=True, op=True, OPM=1)
+        )
+        page.Contents = pdf.make_stream(drawing)
+        source = _save(pdf)
+
+    result, report = compress(source, CompressOptions(max_workers=1))
+    assert report.images_replaced_in_place == 1
+    assert len(result) < len(source)
+    with pikepdf.open(io.BytesIO(result)) as output:
+        page = output.pages[0]
+        assert page.Contents.read_bytes() == drawing
+        state = page.Resources.ExtGState.Ink
+        assert state.OP
+        assert state.op
+        assert state.OPM == 1
+        image = page.Resources.XObject.Picture
+        assert image.ColorSpace == pikepdf.Name.DeviceCMYK
+        assert image.DecodeParms.Predictor == 15
+        assert image.DecodeParms.Colors == 4
+        assert image.read_bytes() == inks.tobytes()
+        assert image.SMask.read_bytes() == mask.tobytes()
+
+
 def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption(
     monkeypatch,
 ) -> None:
