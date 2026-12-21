@@ -686,7 +686,8 @@ def _parser() -> _Parser:
         help=(
             f"Per-page parallelism. 0 (default) = auto (cpu_count-1, min 1). "
             "1 = one worker process: the pages go to it one after the other. "
-            f"2..{_MAX_WORKER_COUNT} = at most N worker processes. Every page job "
+            f"2..{_MAX_WORKER_COUNT} = at most N worker processes. The CPU count "
+            "and available memory can reduce this number. Every page job "
             "runs in a worker process. Each worker gets its own single-page PDF "
             "slice, never the whole source."
         ),

@@ -49,6 +49,7 @@ The comparison uses only the selected mode for all four rivals.
 The `HEAD2HEAD` lines can use a different mode for each rival.
 `settings` distinguishes the default options from a worker override and other diagnostic settings.
 The full-page example above with three workers has a worker override.
+An explicit worker count is a maximum. The engine also limits the number of workers to the CPU count that Python reports, if known. The page count and available memory can reduce it further.
 
 Each rival score must be at least the corresponding HankPDF score minus 0.002.
 Use the smallest rival that meets both requirements for the paired byte count.

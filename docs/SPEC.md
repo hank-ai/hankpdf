@@ -540,7 +540,8 @@ Limits:
                              process: the pages go to it one after the
                              other. N>1 = at most N worker processes.
                              Every page job runs in a worker process
-                             (section 9). The engine lowers the
+                             (section 9). The engine limits the count
+                             to the CPU count if known. It lowers the
                              count when the memory budget is too small
                              (report warning
                              workers-reduced-for-memory-N-to-M). Each
