@@ -3,10 +3,24 @@
 from __future__ import annotations
 
 import io
+import os
 
 import pikepdf
+import pytest
 
-from hankpdf import _extract_ground_truth_text
+from hankpdf import CompressOptions, _extract_ground_truth_text, _resolve_worker_count
+
+
+def test_worker_maximum_respects_cpu_and_page_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A high maximum must not split the memory budget across surplus workers."""
+    options = CompressOptions(max_workers=8)
+    monkeypatch.setattr(os, "cpu_count", lambda: 3)
+    assert _resolve_worker_count(options, 5) == 3
+    assert _resolve_worker_count(options, 2) == 2
+    assert _resolve_worker_count(CompressOptions(max_workers=2), 5) == 2
+    assert _resolve_worker_count(CompressOptions(), 5) == 2
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert _resolve_worker_count(options, 5) == 5
 
 
 def _pdf_with_text_layer(text: str) -> bytes:

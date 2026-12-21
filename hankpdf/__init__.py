@@ -302,7 +302,8 @@ def _resolve_worker_count(options: CompressOptions, n_pages: int) -> int:
     if options.max_workers == 1:
         return 1
     if options.max_workers >= _MIN_EXPLICIT_WORKER_COUNT:
-        return min(options.max_workers, n_pages)
+        # Share the memory budget only among workers the CPUs can run.
+        return min(options.max_workers, n_pages, os.cpu_count() or options.max_workers)
     auto = max(1, (os.cpu_count() or 4) - _AUTO_WORKER_RESERVE)
     return min(auto, n_pages)
 
