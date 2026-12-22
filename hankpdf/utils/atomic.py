@@ -21,6 +21,9 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import signal
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 PARTIAL_SUFFIX = ".partial"
@@ -76,13 +79,40 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dfd)
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+@contextlib.contextmanager
+def _record_publication() -> Iterator[None]:
+    """Finish the rename and record its result before handling a terminal interrupt."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+    interrupted = False
+
+    def defer(_signum: int, _frame: object) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
+
+
+def _atomic_write_bytes(
+    path: Path, data: bytes, on_publish: Callable[[], object] | None = None
+) -> None:
     """Write ``data`` to ``path`` atomically and completely.
 
     Writes to ``path.with_suffix(path.suffix + PARTIAL_SUFFIX)`` first in a
     loop until every byte is written, fsyncs it, and compares the size on
     disk with ``len(data)``. Only then does it :meth:`Path.replace` into
-    ``path``. After the rename, POSIX fsyncs the directory (best effort).
+    ``path``. Record publication before the directory sync so a cancelled
+    run can still warn about a complete file that lost password protection.
 
     The caller must create the output directory. If the partial file
     already exists, the write stops. A failure before the rename leaves
@@ -93,12 +123,18 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     # to that run, including when it is a regular file.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp, flags, 0o644)
+    published = False
     try:
         _write_partial(fd, tmp, data)
-        tmp.replace(path)
+        with _record_publication() if on_publish is not None else contextlib.nullcontext():
+            tmp.replace(path)
+            published = True
+            if on_publish is not None:
+                on_publish()
     except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
+        if not published:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
         raise
     if not _IS_WINDOWS:
         _fsync_dir(path.parent)

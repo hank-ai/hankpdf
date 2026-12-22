@@ -81,6 +81,8 @@ def test_unrepresentable_integer_gives_an_option_error():
 
 
 def test_interruption_stays_an_exception_until_the_console(monkeypatch, capsys):
+    import sys
+
     from hankpdf.cli import main as cli
 
     sentinel = "sensitive context"
@@ -97,6 +99,41 @@ def test_interruption_stays_an_exception_until_the_console(monkeypatch, capsys):
     assert "[E-INTERRUPTED]" in captured.err
     assert sentinel not in captured.err
     assert "Traceback" not in captured.err
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", None)
+        assert cli.console() == 130
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("payload", [b"0123456789", "ab\u00e9defg"])
+def test_stdout_keeps_writing_and_refuses_stalled_output(monkeypatch, payload):
+    import sys
+
+    from hankpdf.cli.main import _write_stdout
+
+    class ShortWriter:
+        def __init__(self):
+            self.buffer = self
+            self.saved = payload[:0]
+            self.stalled = False
+
+        def flush(self):
+            pass
+
+        def write(self, data):
+            if self.stalled:
+                return None
+            self.saved += data[:2]
+            return min(2, len(data))
+
+    stream = ShortWriter()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        patch.setattr("hankpdf.cli.main._stdout_closed", lambda: None)
+        assert _write_stdout(payload) is None
+        assert stream.saved == payload
+        stream.stalled = True
+        assert isinstance(_write_stdout(payload), OSError)
 
 
 def test_page_progress_can_close_after_interruption_at_first_write(monkeypatch):

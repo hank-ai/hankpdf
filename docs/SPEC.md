@@ -522,8 +522,8 @@ Per-page MRC gate:
                                  (see section 4.1b).
 
 Passthrough options:
-  --passthrough-exit-code {0,2}  Default: 0. Use 2 to match the report
-                                 after a successful PDF passthrough.
+  --use-report-exit-code     Exit with code 2 after a successful PDF
+                             passthrough. The default is 0.
   --min-input-mb FLOAT       Default: 0 (off). Return the input unchanged
                              when it is smaller than this many MB (report
                              warning passthrough-min-input-mb).
@@ -619,7 +619,7 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 | Code | Meaning | Script action |
 |---|---|---|
 | 0 | Compressed, verifier passed (or verifier skipped, or `--accept-drift` kept an output that the verifier refused: stderr `W-VERIFIER-FAILED`) | Upload output |
-| 2 | Successful PDF passthrough with `--passthrough-exit-code 2` | Check the report for the output files |
+| 2 | Successful PDF passthrough with `--use-report-exit-code` | Check `output_files` in the current `--report json` result for file output |
 | 10 | Refused: encrypted, no password | Prompt user or pass-through |
 | 11 | Refused: digitally signed, no invalidate flag | Pass-through original |
 | 12 | Refused: oversize (`--max-pages` or `--max-input-mb`) | Pass-through, alert ops |
@@ -638,11 +638,19 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 
 A PDF passthrough has `status="passed_through"` and `exit_code=2` in the report.
 The CLI exits 0 by default after successful delivery.
-Use `--passthrough-exit-code 2` to get the report code from the process.
+Use `--use-report-exit-code` to get the report code from the process.
 A write error takes precedence over the passthrough code.
 Page selection and file splitting can change the delivered bytes.
 
+The Docker entrypoint checks whether it can write to `/data` before it starts the CLI.
+If that check fails, the container exits 2 by default and 30 with `--use-report-exit-code`.
+It produces no report or output in that case.
+
 The terminal command reports `E-INTERRUPTED` on a keyboard interrupt.
+If a decrypted file reached its final name, check for `W-OUTPUT-NOT-ENCRYPTED`
+even when you used `--quiet`. An interrupted command can leave complete files.
+For PDF output to stdout, the CLI gives this warning before it writes any
+decrypted bytes. A pipe can deliver some bytes before it fails.
 Python callers of `main()` and `compress()` still receive `KeyboardInterrupt`.
 
 Invalid arguments produce a coded usage error (exit 40).

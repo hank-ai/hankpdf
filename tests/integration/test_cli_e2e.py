@@ -69,10 +69,12 @@ def test_cli_end_to_end_happy_path(tmp_path, capsys) -> None:  # type: ignore[no
 def test_cli_json_report(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     in_path = _make_pdf(tmp_path)
     out_path = tmp_path / "out.pdf"
-    rc = main([str(in_path), "-o", str(out_path), "--report", "json"])
+    rc = main([str(in_path), "-o", str(out_path), "--report", "json", "--use-report-exit-code"])
     assert rc == 0
     out = capsys.readouterr().out
     data = json.loads(out)
+    assert data["status"] == "ok"
+    assert data["exit_code"] == 0
     assert "ratio" in data
     assert "input_bytes" in data
     assert data["pages"] == 1
@@ -90,7 +92,7 @@ def test_passthrough_exit_code_matches_the_report_on_request(tmp_path, capsys):
     assert result == source
     assert report.status == "passed_through"
     assert report.exit_code == 2
-    for expected, flags in ((0, []), (2, ["--passthrough-exit-code", "2"])):
+    for expected, flags in ((0, []), (2, ["--use-report-exit-code"])):
         output = tmp_path / f"out-{expected}.pdf"
         rc = main(
             [str(original), "-o", str(output), "--min-input-mb", "1", "--report", "json", *flags]

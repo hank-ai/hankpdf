@@ -91,8 +91,10 @@ The report shows `status="passed_through"`, `exit_code=2` and the warning
 The input and output hashes match for a complete file without splitting.
 
 The CLI exits 0 after a successful passthrough by default.
-Use `--passthrough-exit-code 2` to match the report.
-Check the output list if you select pages or split the file.
+Use `--use-report-exit-code` to get exit 2 for a passthrough.
+Use `--report json` to read the status and warnings.
+For file output, check `output_files` for byte counts, hashes and page numbers.
+The correlation file lists the output names.
 
 Overrides:
 

@@ -10,6 +10,8 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import errno
+import functools
 import hashlib
 import io
 import json
@@ -51,6 +53,7 @@ from hankpdf import (
     TotalTimeoutError,
     _compute_worker_mem_cap,
     _enforce_input_policy,
+    _write_stderr,
     compress,
     triage,
 )
@@ -73,7 +76,12 @@ from hankpdf.engine.subset_resources import Prover
 from hankpdf.exceptions import EnvironmentError as HankEnvironmentError
 from hankpdf.sandbox.prover import subset_prover
 from hankpdf.types import _is_finite_number
-from hankpdf.utils.atomic import PARTIAL_SUFFIX, _atomic_write_bytes, _fsync_dir
+from hankpdf.utils.atomic import (
+    PARTIAL_SUFFIX,
+    _atomic_write_bytes,
+    _fsync_dir,
+    _record_publication,
+)
 from hankpdf.utils.log import redact_filename
 from hankpdf.utils.text import format_page_list_short
 
@@ -602,13 +610,11 @@ def _parser() -> _Parser:
         ),
     )
     p.add_argument(
-        "--passthrough-exit-code",
-        type=int,
-        choices=(EXIT_OK, EXIT_NOOP_PASSTHROUGH),
-        default=EXIT_OK,
+        "--use-report-exit-code",
+        action="store_true",
         help=(
-            "Set the exit code for a successful PDF passthrough. "
-            "The default is 0. Set 2 to match the report."
+            "Exit with code 2 after a successful PDF passthrough to match the report. "
+            "The default is 0. A compressed PDF still gives 0."
         ),
     )
     p.add_argument(
@@ -1246,11 +1252,18 @@ def _write_stdout(data: bytes | str) -> OSError | None:
     try:
         if isinstance(data, bytes):
             sys.stdout.flush()
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-        else:
-            sys.stdout.write(data)
-            sys.stdout.flush()
+        remaining = memoryview(data) if isinstance(data, bytes) else data
+        while remaining:
+            count = (
+                sys.stdout.write(remaining)
+                if isinstance(remaining, str)
+                else sys.stdout.buffer.write(remaining)
+            )
+            if count is None or count <= 0:
+                _stdout_closed()
+                return OSError(errno.EIO, "Standard output accepted no data.")
+            remaining = remaining[count:]
+        sys.stdout.flush()
     except OSError as exc:
         _stdout_closed()
         return exc
@@ -1644,6 +1657,12 @@ class _ChunkWriter:
                 )
             self.stage_dir = None
 
+    def _record_chunk(self, written: _ChunkFile, meta: Chunk) -> None:
+        self.files.append(written)
+        self.meta.append(meta)
+        if self.stage_dir is None:
+            self.published = len(self.files)
+
     def run(self, pending: list[Chunk], stream: Iterator[Chunk], n_pages: int) -> int | None:
         """Write every chunk; return an exit code when the run stops, else None.
 
@@ -1672,11 +1691,9 @@ class _ChunkWriter:
             meta = dataclasses.replace(chunk, data=b"")
             try:
                 with self.termination.publication():
-                    _atomic_write_bytes(target, chunk.data)
-                    self.files.append(written)
-                    self.meta.append(meta)
-                    if self.stage_dir is None:
-                        self.published = number
+                    _atomic_write_bytes(
+                        target, chunk.data, functools.partial(self._record_chunk, written, meta)
+                    )
             except OSError as exc:
                 del chunk
                 return self._write_failed(exc, number, stream, len(pending))
@@ -1697,7 +1714,7 @@ class _ChunkWriter:
         for number, written in enumerate(self.files, start=1):
             final = _chunk_path(self.output, number, pad)
             try:
-                with self.termination.publication():
+                with self.termination.publication(), _record_publication():
                     written.path.replace(final)
                     written.path = final
                     self.published = number
@@ -1865,6 +1882,7 @@ def _write_whole(
     label: str | Path | None,
     *,
     over_cap_reason: str | None = None,
+    decrypted: bool = False,
 ) -> tuple[int | None, _WriteOutcome | None]:
     """Write ``output_bytes`` to ``-o`` itself.
 
@@ -1873,12 +1891,14 @@ def _write_whole(
     the report gets chunks-over-cap-1).
     """
     try:
-        _atomic_write_bytes(args.output, output_bytes)
+        warn = functools.partial(_decrypted_warning, decrypted=True, label=label)
+        _atomic_write_bytes(args.output, output_bytes, warn if decrypted else None)
     except OSError as exc:
         return _output_write_failed(exc, args.output, label), None
     written = _written_file(args.output, output_bytes, tuple(range(1, n_pages + 1)))
+    protection = ("output-not-encrypted",) if decrypted else ()
     if over_cap_reason is None:
-        return None, _WriteOutcome([written])
+        return None, _WriteOutcome([written], warnings=protection)
     written.over_cap = True
     warnings = chunk_warnings(1, 0)
     if not args.quiet:
@@ -1893,7 +1913,7 @@ def _write_whole(
             ),
             file=sys.stderr,
         )
-    return None, _WriteOutcome([written], warnings=warnings)
+    return None, _WriteOutcome([written], warnings=(*warnings, *protection))
 
 
 def _write_chunks(
@@ -1957,6 +1977,7 @@ def _write_chunks(
                 n_pages,
                 label,
                 over_cap_reason="a single page cannot be split further",
+                decrypted=source_decrypted,
             )
         rc, outcome = _write_whole(
             args,
@@ -1964,6 +1985,7 @@ def _write_chunks(
             len(chunk.pages),
             label,
             over_cap_reason="the chunk cannot be split further" if chunk.over_cap else None,
+            decrypted=decrypted or source_decrypted,
         )
         if outcome is None:
             return rc, None
@@ -1972,7 +1994,6 @@ def _write_chunks(
         outcome.warnings = (
             *outcome.warnings,
             *chunk_warnings(0, chunk.pages_kept_whole),
-            *_decrypted_warning(decrypted=decrypted, label=label),
         )
         outcome.strips = _sum_strips(meta)
         return None, outcome
@@ -2037,20 +2058,16 @@ def _write_chunks(
 
 
 def _decrypted_warning(*, decrypted: bool, label: str | Path | None) -> tuple[str, ...]:
-    """Return ``("output-not-encrypted",)`` and print its stderr line when the split decrypted.
-
-    Not suppressed by --quiet: the files lost the protection of the input.
-    """
+    """Warn on stderr when the PDF loses protection, even with --quiet."""
     if not decrypted:
         return ()
-    print(
+    _write_stderr(
         _warn(
             "W-OUTPUT-NOT-ENCRYPTED",
             "the input was encrypted. The output files have no password or permission restrictions "
             "(report warning output-not-encrypted).",
             input_name=label,
-        ),
-        file=sys.stderr,
+        )
     )
     return ("output-not-encrypted",)
 
@@ -2110,14 +2127,16 @@ def _write_pdf_files(
         return _output_write_failed(exc, output, label), None
     check = _stale_check_before_write(output, args.input)
     n_pages = report.pages
+    decrypted = "output-not-encrypted" in report.warnings
     if args.max_output_mb is None or len(output_bytes) <= _mb_to_bytes(args.max_output_mb):
-        rc, outcome = _write_whole(args, output_bytes, n_pages, label)
+        rc, outcome = _write_whole(args, output_bytes, n_pages, label, decrypted=decrypted)
     elif "passthrough-signed" in report.warnings:
         rc, outcome = _write_whole(
             args,
             output_bytes,
             n_pages,
             label,
+            decrypted=decrypted,
             over_cap_reason=(
                 "the CLI did not split it, because the output is the signed input "
                 "byte for byte (--preserve-signatures) and a chunk would lose the signature"
@@ -2130,12 +2149,10 @@ def _write_pdf_files(
             output_bytes,
             label,
             started=started,
-            source_decrypted="output-not-encrypted" in report.warnings,
+            source_decrypted=decrypted,
         )
     if outcome is None:
         return rc, None
-    if "output-not-encrypted" in report.warnings and "output-not-encrypted" not in outcome.warnings:
-        _decrypted_warning(decrypted=True, label=label)
     _report_stale_files(
         check, [f.path for f in outcome.files], wrote_split=outcome.split, label=label
     )
@@ -2537,7 +2554,7 @@ def console() -> int:
     try:
         return main()
     except KeyboardInterrupt:
-        print(_warn_error("E-INTERRUPTED", "Operation interrupted."), file=sys.stderr)
+        _write_stderr(_warn_error("E-INTERRUPTED", "Operation interrupted."))
         return EXIT_INTERRUPTED
 
 
@@ -2881,6 +2898,8 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                 ),
                 file=sys.stderr,
             )
+        # A pipe can expose part of the PDF even if the write fails.
+        _decrypted_warning(decrypted="output-not-encrypted" in report.warnings, label=_label)
         stdout_exc = _write_stdout(output_bytes)
         if stdout_exc is not None:
             return _output_write_failed(stdout_exc, None, _label, what="the output")
@@ -2959,7 +2978,7 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                     # asked for did not arrive, so the run is not "ok".
                     return _output_write_failed(stdout_exc, None, _label, what="the report")
 
-    if report.status == "passed_through" and args.passthrough_exit_code == EXIT_NOOP_PASSTHROUGH:
+    if report.status == "passed_through" and args.use_report_exit_code:
         return EXIT_NOOP_PASSTHROUGH
     return EXIT_OK
 
