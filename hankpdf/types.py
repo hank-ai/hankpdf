@@ -6,6 +6,7 @@ the source of truth; any change here is a public-API change.
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -23,6 +24,16 @@ ChromaSubsampling = Literal["4:4:4", "4:2:2", "4:2:0"]
 JpegEncoder = Literal["auto", "pillow"]
 Status = Literal["ok", "passed_through", "refused", "drift_aborted"]
 VerifierStatus = Literal["pass", "fail", "skipped"]
+
+
+def _is_finite_number(value: object) -> bool:
+    """Check that the option fits in a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -158,6 +169,10 @@ class CompressOptions:
     output_pdf_version: str = "1.7"
 
     def __post_init__(self) -> None:
+        for name in ("min_ratio", "min_image_byte_fraction", "min_input_mb", "max_input_mb"):
+            if not _is_finite_number(getattr(self, name)):
+                msg = f"{name} must be a finite number"
+                raise ValueError(msg)
         if self.jpeg_encoder not in get_args(JpegEncoder):
             msg = (
                 f"jpeg_encoder must be one of {', '.join(get_args(JpegEncoder))}; "
@@ -175,9 +190,7 @@ class CompressOptions:
             raise ValueError(msg)
         floor = self.inplace_ssim_floor
         if floor is not None and (
-            isinstance(floor, bool)
-            or not isinstance(floor, (int, float))
-            or not 0.5 < float(floor) <= 1.0  # noqa: PLR2004
+            isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 0.5 < floor <= 1.0  # noqa: PLR2004
         ):
             msg = f"inplace_ssim_floor must be above 0.5 and at most 1.0 (got {floor!r})"
             raise ValueError(msg)

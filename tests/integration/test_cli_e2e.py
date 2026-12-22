@@ -79,6 +79,32 @@ def test_cli_json_report(tmp_path, capsys) -> None:  # type: ignore[no-untyped-d
 
 
 @pytest.mark.integration
+def test_passthrough_exit_code_matches_the_report_on_request(tmp_path, capsys):
+    from hankpdf import CompressOptions, compress
+    from tests.product_fixtures import native_document
+
+    source = native_document(1)
+    original = tmp_path / "original.pdf"
+    original.write_bytes(source)
+    result, report = compress(source, options=CompressOptions(min_input_mb=1))
+    assert result == source
+    assert report.status == "passed_through"
+    assert report.exit_code == 2
+    for expected, flags in ((0, []), (2, ["--passthrough-exit-code", "2"])):
+        output = tmp_path / f"out-{expected}.pdf"
+        rc = main(
+            [str(original), "-o", str(output), "--min-input-mb", "1", "--report", "json", *flags]
+        )
+        assert rc == expected
+        data = json.loads(capsys.readouterr().out)
+        assert data["exit_code"] == report.exit_code
+        assert data["status"] == report.status
+        assert data["warnings"] == list(report.warnings)
+        assert output.read_bytes() == source
+    assert original.read_bytes() == source
+
+
+@pytest.mark.integration
 def test_cli_encrypted_input_exits_10(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     pdf = pikepdf.new()
     pdf.add_blank_page(page_size=(612, 792))

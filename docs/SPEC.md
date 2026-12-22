@@ -8,6 +8,9 @@ All other surfaces (CLI, Docker entrypoint) call this API internally. The datacl
 
 ### 1.1 Types
 
+Use finite numbers for `min_ratio`, `min_image_byte_fraction`, `min_input_mb` and `max_input_mb`.
+`CompressOptions` raises `ValueError` for a non-finite value.
+
 ```python
 @dataclass(frozen=True)
 class CompressOptions:
@@ -264,6 +267,11 @@ The CLI binary is named `hankpdf`. Same binary on Windows, macOS, Linux (file ex
 
 ### 2.1 Flags
 
+Use finite numbers for the ratio, image fraction and size limits.
+Use positive whole seconds for both CLI timeouts.
+The timeout and photo DPI values must fit in a finite float.
+The CLI rejects NaN and infinity with exit code 40 before it reads the input.
+
 `hankpdf --help` prints the same flags.
 
 ```
@@ -513,7 +521,9 @@ Per-page MRC gate:
                                  --verify also call every page MRC-worthy
                                  (see section 4.1b).
 
-Passthrough floors:
+Passthrough options:
+  --passthrough-exit-code {0,2}  Default: 0. Use 2 to match the report
+                                 after a successful PDF passthrough.
   --min-input-mb FLOAT       Default: 0 (off). Return the input unchanged
                              when it is smaller than this many MB (report
                              warning passthrough-min-input-mb).
@@ -609,7 +619,7 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 | Code | Meaning | Script action |
 |---|---|---|
 | 0 | Compressed, verifier passed (or verifier skipped, or `--accept-drift` kept an output that the verifier refused: stderr `W-VERIFIER-FAILED`) | Upload output |
-| 2 | No-op: input already small enough (below `--min-input-mb` or ratio below `--min-ratio`). The process exits 0 today (see the known defect below); the report carries 2 | Upload input unchanged |
+| 2 | Successful PDF passthrough with `--passthrough-exit-code 2` | Check the report for the output files |
 | 10 | Refused: encrypted, no password | Prompt user or pass-through |
 | 11 | Refused: digitally signed, no invalidate flag | Pass-through original |
 | 12 | Refused: oversize (`--max-pages` or `--max-input-mb`) | Pass-through, alert ops |
@@ -623,10 +633,17 @@ Stable across versions. Scripts MUST branch on these, not on parsed stdout.
 | 20 | Verifier failed: content drift detected | Do NOT upload output; keep original |
 | 30 | Engine internal error, a timeout, or a failed output write (`E-OUTPUT-WRITE`). An exception that no handler of the CLI expected gives one `E-ENGINE-ERROR` line with its class and its place in hankpdf, and exit 30: no input gives a traceback and exit 1 | Retry; then fall back to original |
 | 40 | Invalid CLI usage (a refused parse: an unknown flag, a refused flag value, an extra argument; or caught after parse: missing INPUT/-o, unreadable password file, out-of-range `--pages`, empty `--pages` set, stdout chosen with multi-page image export, a bad `--correlation-id`, `--legal-mode` or `--target-pdfa`, which are not built, a file name that the CLI makes from `-o` and that is the input file, an input file that the CLI cannot read, `--pages` that selects a subset of a signed document with `--preserve-signatures`) | Fix invocation |
+| 130 | The user interrupted the command | Check for completed files before retrying |
 | 2xx | Reserved for transient failures; not used by the local CLI today | Retry with exponential backoff |
 
-**Known defect: passthrough exits 0.** A passthrough report carries `exit_code: 2` and `status: "passed_through"`, but the CLI process exits 0 (`hankpdf/cli/main.py`, the last `return EXIT_OK` of `main()`). Until that is fixed, read `status` in the `--report json` output to tell a passthrough from a compressed output.
+A PDF passthrough has `status="passed_through"` and `exit_code=2` in the report.
+The CLI exits 0 by default after successful delivery.
+Use `--passthrough-exit-code 2` to get the report code from the process.
+A write error takes precedence over the passthrough code.
+Page selection and file splitting can change the delivered bytes.
 
+The terminal command reports `E-INTERRUPTED` on a keyboard interrupt.
+Python callers of `main()` and `compress()` still receive `KeyboardInterrupt`.
 
 Invalid arguments produce a coded usage error (exit 40).
 
@@ -930,6 +947,7 @@ The CLI includes a bracketed code on diagnostic lines. Warnings describe the out
 - `E-OCR-TIMEOUT`
 - `E-ENV-MISSING`
 - `E-USAGE`
+- `E-INTERRUPTED`
 - `E-MEM-CAP`
 - `E-HOST-RESOURCE`
 - `E-OUTPUT-WRITE`

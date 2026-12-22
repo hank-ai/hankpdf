@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from hankpdf import __version__
-from hankpdf.cli.main import main
+import io
+
+import pytest
+
+from hankpdf import CompressOptions, __version__
+from hankpdf.cli.main import EXIT_USAGE, _parser, _read_capped, main
 
 
 def test_cli_version_flag(capsys) -> None:  # type: ignore[no-untyped-def]
@@ -27,3 +31,89 @@ def test_cli_doctor_exits_0_and_prints_env(capsys) -> None:  # type: ignore[no-u
     out = capsys.readouterr().out
     assert "hankpdf" in out
     assert "python" in out.lower()
+
+
+@pytest.mark.parametrize(
+    ("field", "flag"),
+    [
+        ("min_ratio", "--min-ratio"),
+        ("min_image_byte_fraction", "--per-page-min-image-fraction"),
+        ("min_input_mb", "--min-input-mb"),
+        ("max_input_mb", "--max-input-mb"),
+        (None, "--max-output-mb"),
+    ],
+)
+def test_nonfinite_limits_fail_before_reading_input(field, flag, capsys):
+    if field:
+        with pytest.raises(ValueError, match=field):
+            CompressOptions(**{field: 10**400})
+    for raw in ("nan", "inf", "-inf", "1e400"):
+        if field:
+            with pytest.raises(ValueError, match=field):
+                CompressOptions(**{field: float(raw)})
+        with pytest.raises(SystemExit) as error:
+            main(["-", "-o", "-", f"{flag}={raw}"])
+        assert error.value.code == EXIT_USAGE
+        message = capsys.readouterr().err
+        assert flag in message
+        assert "finite" in message
+
+
+def test_large_finite_input_limit_does_not_request_a_buffer_of_that_size():
+    from hankpdf.cli.main import _mb_to_bytes
+
+    args = _parser().parse_args(["--max-input-mb", "1e308", "--max-output-mb", "1e308"])
+    assert _read_capped(io.BytesIO(b"x"), _mb_to_bytes(args.max_input_mb)) == b"x"
+    assert _mb_to_bytes(args.max_output_mb) > 1e308
+    assert _mb_to_bytes(1 / 1024**2) == 1
+    assert _read_capped(io.BytesIO(b"ab"), 0) == b"a"
+
+
+def test_unrepresentable_integer_gives_an_option_error():
+    from hankpdf import compress
+
+    huge = 10**400
+    with pytest.raises(ValueError, match="inplace_ssim_floor"):
+        CompressOptions(inplace_ssim_floor=huge)
+    for field in ("per_page_timeout_seconds", "total_timeout_seconds"):
+        with pytest.raises(ValueError, match=field):
+            compress(b"", CompressOptions(**{field: huge}))
+
+
+def test_interruption_stays_an_exception_until_the_console(monkeypatch, capsys):
+    from hankpdf.cli import main as cli
+
+    sentinel = "sensitive context"
+
+    def stop(*args):
+        raise KeyboardInterrupt(sentinel)
+
+    monkeypatch.setattr(cli, "_main", stop)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main([])
+    assert cli.console() == 130
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "[E-INTERRUPTED]" in captured.err
+    assert sentinel not in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_page_progress_can_close_after_interruption_at_first_write(monkeypatch):
+    from tqdm import tqdm
+
+    from hankpdf.cli.main import _page_progress
+
+    bars = []
+
+    def interrupt(bar, *args, **kwargs):
+        if not bars:
+            bars.append(bar)
+            raise KeyboardInterrupt
+        return True
+
+    monkeypatch.setattr(tqdm, "display", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _page_progress("pages", 1)
+    # The progress bar also calls close() from its destructor.
+    bars[0].close()

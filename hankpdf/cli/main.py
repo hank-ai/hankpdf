@@ -72,9 +72,13 @@ from hankpdf.engine.image_export import _MAX_IMAGE_DPI_LIB, iter_pages_as_images
 from hankpdf.engine.subset_resources import Prover
 from hankpdf.exceptions import EnvironmentError as HankEnvironmentError
 from hankpdf.sandbox.prover import subset_prover
+from hankpdf.types import _is_finite_number
 from hankpdf.utils.atomic import PARTIAL_SUFFIX, _atomic_write_bytes, _fsync_dir
 from hankpdf.utils.log import redact_filename
 from hankpdf.utils.text import format_page_list_short
+
+if typing.TYPE_CHECKING:
+    from tqdm import tqdm  # type: ignore[import-untyped]
 
 
 def _input_label(input_path: Path | None) -> str | Path | None:
@@ -100,60 +104,35 @@ _MAX_PAGES_RANGE = 1_000_000  # cap --pages "lo-hi" span to prevent DoS via
 # set(range(1, 10**11)) materialization — see DCR Wave 1.
 
 
-def _positive_float(raw: str) -> float:
-    """argparse type for flags that must be > 0.
-
-    Without this, `0` passes argparse, propagates through the full compress
-    pipeline, and only crashes at the very end when a downstream validator
-    rejects it. Failing fast at parse time keeps the error local to the
-    CLI flag the user got wrong.
-    """
-    try:
-        f = float(raw)
-    except ValueError as e:
-        msg = f"invalid float: {raw!r}"
-        raise argparse.ArgumentTypeError(msg) from e
-    if f <= 0:
-        msg = f"must be > 0 (got {f})"
+def _finite_float(raw: str) -> float:
+    """Reject invalid limits before the CLI reads any input."""
+    value = float(raw)
+    if not _is_finite_number(value):
+        msg = "Use a finite number."
         raise argparse.ArgumentTypeError(msg)
-    return f
+    return value
+
+
+def _mb_to_bytes(value: float) -> int:
+    """Convert the limit without overflow when the float is large."""
+    numerator, denominator = value.as_integer_ratio()
+    return numerator * 1024**2 // denominator
 
 
 def _positive_mb_value(raw: str) -> float:
-    """argparse type for megabyte flags where int(value * 1024**2) must be
-    >= 1 (i.e., the value must round up to at least one byte).
-
-    ``_positive_float`` alone would accept ``1e-10`` — > 0 but rounds to
-    zero bytes, which propagates as ``max_bytes=0`` into
-    ``split_pdf_by_size`` and raises a bare ValueError deep in the pipeline.
-    Reject at parse time so the user gets a clear message naming the flag.
-    """
-    f = _positive_float(raw)
-    if int(f * 1024 * 1024) < 1:
-        msg = (
-            f"must round to >= 1 byte (got {f} MB = "
-            f"{int(f * 1024 * 1024)} bytes). Try a value >= 0.000001."
-        )
+    """Require enough space for at least one output byte."""
+    value = _finite_float(raw)
+    if _mb_to_bytes(value) < 1:
+        msg = "Specify at least one byte."
         raise argparse.ArgumentTypeError(msg)
-    return f
+    return value
 
 
 def _positive_int(raw: str) -> int:
-    """argparse type for int flags that must be >= 1.
-
-    Used for --per-page-timeout-seconds and --total-timeout-seconds:
-    zero or negative values make future.result(timeout=X) raise
-    TimeoutError immediately on every page, producing a flood of
-    PerPageTimeoutError from deep in the engine. Reject at parse
-    time so the error names the right flag.
-    """
-    try:
-        n = int(raw)
-    except ValueError as e:
-        msg = f"invalid int: {raw!r}"
-        raise argparse.ArgumentTypeError(msg) from e
-    if n < 1:
-        msg = f"must be >= 1 (got {n})"
+    """Require a positive integer that fits in a finite float."""
+    n = int(raw)
+    if n < 1 or not _is_finite_number(n):
+        msg = "Use a finite whole number of 1 or more."
         raise argparse.ArgumentTypeError(msg)
     return n
 
@@ -261,19 +240,19 @@ EXIT_VERIFIER_FAIL = 20
 EXIT_ENGINE_ERROR = 30
 EXIT_USAGE = 40
 EXIT_DOCTOR_FAILED = 41
+EXIT_INTERRUPTED = 130
 
 # What a valid value of an option is, by the type function of the option.
 # A usage error names this text, never the value that the user typed.
 _VALUE_RULES: dict[object, str] = {
-    _positive_float: "a number above 0",
-    _positive_mb_value: "a number of megabytes above 0 that is at least 1 byte",
-    _positive_int: "a whole number of 1 or more",
+    _finite_float: "a finite number",
+    _positive_mb_value: "a finite number of megabytes for at least 1 byte",
+    _positive_int: "a finite whole number of 1 or more",
     _max_workers_value: f"a whole number from 0 to {_MAX_WORKER_COUNT}",
     _inplace_dpi: "a whole number from 50 to 600",
     _inplace_floor: "a number above 0.5 and at most 1.0",
     _positive_dpi: f"a whole number from 1 to {_MAX_IMAGE_DPI}",
     int: "a whole number",
-    float: "a number",
 }
 
 # The fixed opening words of the argparse messages (Python 3.12), by fault.
@@ -537,14 +516,12 @@ def _parser() -> _Parser:
     )
     p.add_argument(
         "--per-page-min-image-fraction",
-        type=float,
+        type=_finite_float,
         default=0.30,
         help=(
-            "Per-page MRC gate threshold. Pages with image_xobject_bytes / "
-            "page_byte_budget below this fraction are copied verbatim instead "
-            "of recompressed. Default 0.30 — catches native-export PDFs and "
-            "skips them. Set to 0.0 to force the full MRC pipeline on every "
-            "page."
+            "Use a finite fraction of page bytes for the image threshold. "
+            "The default is 0.30. Below this fraction, HankPDF can still compress "
+            "images in place. Set 0 to consider every page for rebuilding."
         ),
     )
 
@@ -599,29 +576,39 @@ def _parser() -> _Parser:
     )
     p.add_argument(
         "--max-input-mb",
-        type=float,
+        type=_finite_float,
         default=250.0,
-        help="Refuse an input larger than this many MB (exit 12). Default: 250.",
+        help="Set a finite input limit in MB. Larger inputs give exit 12. The default is 250.",
     )
     p.add_argument(
         "--min-input-mb",
-        type=float,
+        type=_finite_float,
         default=0.0,
         help=(
-            "Skip compression (return input unchanged) when the input is "
+            "Use a finite size in MB. Return the input unchanged when it is "
             "smaller than this many MB. Default 0 (gate disabled). Emits a "
             "'passthrough-min-input-mb' warning in the report."
         ),
     )
     p.add_argument(
         "--min-ratio",
-        type=float,
+        type=_finite_float,
         default=1.5,
         help=(
-            "If realized compression ratio is below this, return the input "
-            "unchanged rather than a larger output. Default 1.5 (matches "
-            "CompressOptions default). Set to 0 to disable. Emits a "
-            "'passthrough-ratio-floor' warning in the report."
+            "Set a finite minimum ratio of input bytes to output bytes. "
+            "The default is 1.5. Set 0 to disable this check. "
+            "Below the ratio, HankPDF keeps the original pages and reports "
+            "'passthrough-ratio-floor'."
+        ),
+    )
+    p.add_argument(
+        "--passthrough-exit-code",
+        type=int,
+        choices=(EXIT_OK, EXIT_NOOP_PASSTHROUGH),
+        default=EXIT_OK,
+        help=(
+            "Set the exit code for a successful PDF passthrough. "
+            "The default is 0. Set 2 to match the report."
         ),
     )
     p.add_argument(
@@ -629,7 +616,7 @@ def _parser() -> _Parser:
         type=_positive_mb_value,
         default=None,
         help=(
-            "Cap the output PDF size. If the compressed output exceeds this "
+            "Set a finite output limit of at least one byte in MB. If the output exceeds this "
             "value, split into multiple files named {base}_001{ext}, "
             "{base}_002{ext}, ... (zero-padded, 1-indexed) preserving page "
             "order. Useful for email attachment limits, archival chunk "
@@ -707,9 +694,9 @@ def _parser() -> _Parser:
         type=_positive_int,
         default=120,
         help=(
-            "Per-page wall-clock budget for rasterize+OCR+compose+verify. "
-            "On overrun, the page's Tesseract subprocess is killed and "
-            "PerPageTimeoutError is raised. Default: 120."
+            "Set the time budget per page in positive whole seconds. "
+            "The default is 120. The budget includes rendering, OCR, "
+            "assembly and verification. A timeout stops the run."
         ),
     )
     p.add_argument(
@@ -717,9 +704,8 @@ def _parser() -> _Parser:
         type=_positive_int,
         default=1200,
         help=(
-            "Total wall-clock budget for the whole compress() call. On "
-            "overrun, TotalTimeoutError is raised between pipeline phases. "
-            "Default: 1200 (20 min)."
+            "Set the total time budget in positive whole seconds. "
+            "The default is 1200 (20 min). A timeout stops the run."
         ),
     )
 
@@ -1285,7 +1271,7 @@ def _read_capped(stream: typing.BinaryIO, limit_bytes: int) -> bytes:
     want = limit_bytes + 1
     buf = bytearray()
     while len(buf) < want:
-        chunk = stream.read(want - len(buf))
+        chunk = stream.read(min(io.DEFAULT_BUFFER_SIZE, want - len(buf)))
         if not chunk:
             break
         buf += chunk
@@ -1938,7 +1924,7 @@ def _write_chunks(
     input, so the check is complete. It refuses more names than the final
     count uses (a 10-page document in 2 chunks refuses ``_007`` too).
     """
-    max_bytes = int(args.max_output_mb * 1024 * 1024)
+    max_bytes = _mb_to_bytes(args.max_output_mb)
     output: Path = args.output
     pending: list[Chunk] = []
     try:
@@ -2124,7 +2110,7 @@ def _write_pdf_files(
         return _output_write_failed(exc, output, label), None
     check = _stale_check_before_write(output, args.input)
     n_pages = report.pages
-    if args.max_output_mb is None or len(output_bytes) <= int(args.max_output_mb * 1024 * 1024):
+    if args.max_output_mb is None or len(output_bytes) <= _mb_to_bytes(args.max_output_mb):
         rc, outcome = _write_whole(args, output_bytes, n_pages, label)
     elif "passthrough-signed" in report.warnings:
         rc, outcome = _write_whole(
@@ -2270,6 +2256,26 @@ def _image_export_failed(
             file=sys.stderr,
         )
     return rc
+
+
+def _page_progress(label: str, total: int) -> tqdm:
+    """Initialize the timer before the first interruptible progress write."""
+    from tqdm import tqdm
+
+    # By default tqdm writes before it starts its timer. If Ctrl+C stops
+    # that write, close() raises a second exception during cleanup.
+    bar = tqdm(
+        total=total,
+        desc=label,
+        unit="pg",
+        file=sys.stderr,
+        dynamic_ncols=True,
+        delay=float("inf"),
+    )
+    bar.delay = 0
+    with bar.get_lock():
+        bar.refresh(nolock=True)
+    return bar
 
 
 def _run_image_export(
@@ -2419,18 +2425,7 @@ def _run_image_export(
     # Progress: tqdm bar ticks on each encoded page, so a 400-page PNG
     # export shows real progress (was silent while ~8 GB buffered in
     # memory pre-Task-8). --quiet suppresses it.
-    from tqdm import tqdm  # type: ignore[import-untyped]
-
-    _bar: tqdm | None = None
-    if not args.quiet:
-        _bar = tqdm(
-            total=n,
-            desc=f"{image_format}",
-            unit="pg",
-            file=sys.stderr,
-            dynamic_ncols=True,
-            leave=True,
-        )
+    _bar = None if args.quiet else _page_progress(image_format, n)
 
     def _progress(phase: str, _current: int, _total: int) -> None:
         if _bar is not None and phase == "page_done":
@@ -2537,11 +2532,20 @@ def _internal_error(exc: Exception) -> int:
     return EXIT_ENGINE_ERROR
 
 
+def console() -> int:
+    """Report an interruption at the terminal after the engine cleans up."""
+    try:
+        return main()
+    except KeyboardInterrupt:
+        print(_warn_error("E-INTERRUPTED", "Operation interrupted."), file=sys.stderr)
+        return EXIT_INTERRUPTED
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return its exit code (SPEC section 2.2).
 
     No exception leaves this function, except the ``SystemExit`` of
-    argparse (``--help``, and exit 2 for a refused argument) and
+    argparse (``--help``, and exit 40 for a refused argument) and
     ``KeyboardInterrupt``. An exception that no handler expected gives one
     ``[E-ENGINE-ERROR]`` line (:func:`_internal_error`) and exit 30.
     """
@@ -2648,7 +2652,7 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
         return EXIT_ENV_MISSING
 
     # Read input: one bounded read for every input (stdin, a file, a FIFO).
-    limit_bytes = int(args.max_input_mb * 1024 * 1024)
+    limit_bytes = _mb_to_bytes(args.max_input_mb)
     input_bytes: bytes | None
     if str(args.input) == "-":
         input_bytes = _read_stdin_capped(limit_bytes)
@@ -2784,8 +2788,6 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
     # Progress: tqdm bar for the per-page phase + plain stderr lines for
     # the triage/merge/verify milestones. All output goes to stderr so that
     # --report json on stdout stays clean for piping. --quiet suppresses both.
-    from tqdm import tqdm
-
     from hankpdf import ProgressEvent
 
     _bar: tqdm | None = None
@@ -2797,14 +2799,7 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
         if event.phase == "triage_complete":
             print(f"{_prefix} {event.message}", file=sys.stderr, flush=True)
             # Create the per-page bar up front with total page count.
-            _bar = tqdm(
-                total=event.total,
-                desc="pages",
-                unit="pg",
-                file=sys.stderr,
-                dynamic_ncols=True,
-                leave=True,
-            )
+            _bar = _page_progress("pages", event.total)
         elif event.phase == "page_start" and _bar is not None:
             _bar.set_postfix_str(f"rasterizing p{event.current}")
         elif event.phase == "page_done" and _bar is not None:
@@ -2877,7 +2872,7 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
     written_files: list[_ChunkFile] | None = None
     if str(args.output) == "-":
         # Stdout: can't split; always write the merged bytes.
-        if args.max_output_mb is not None and len(output_bytes) > args.max_output_mb * 1024 * 1024:
+        if args.max_output_mb is not None and len(output_bytes) > _mb_to_bytes(args.max_output_mb):
             print(
                 _warn(
                     "W-MAX-OUTPUT-MB-STDOUT",
@@ -2964,8 +2959,10 @@ def _main(argv: list[str], started_at: datetime.datetime) -> int:
                     # asked for did not arrive, so the run is not "ok".
                     return _output_write_failed(stdout_exc, None, _label, what="the report")
 
+    if report.status == "passed_through" and args.passthrough_exit_code == EXIT_NOOP_PASSTHROUGH:
+        return EXIT_NOOP_PASSTHROUGH
     return EXIT_OK
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(console())

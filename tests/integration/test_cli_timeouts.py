@@ -1,16 +1,4 @@
-"""Regression: CLI timeout flags must reject non-positive values at parse
-time, not accept them and fail later inside the pipeline.
-
-With ``per_page_timeout_seconds=0``, ``future.result(timeout=0)`` raises
-TimeoutError instantly — every page fails with PerPageTimeoutError, deep
-inside the engine. The user got EXIT_ENGINE_ERROR for a flag they got
-wrong at the CLI. Argparse-time validation fails fast with EXIT_USAGE=2
-(argparse's conventional exit code) and a clear ``invalid value for
---per-page-timeout-seconds`` message.
-
-``--max-workers`` got the same treatment in commit ``9b92d60``; these
-are its sibling flags.
-"""
+"""The CLI rejects invalid timeout values with exit code 40 before it reads the input."""
 
 from __future__ import annotations
 
@@ -23,11 +11,11 @@ from hankpdf.cli.main import main
     "flag",
     ["--per-page-timeout-seconds", "--total-timeout-seconds"],
 )
-@pytest.mark.parametrize("bad", ["0", "-1", "-100"])
-def test_timeout_flag_rejects_non_positive(flag: str, bad: str) -> None:
-    """Argparse must reject with SystemExit(40), not accept and fail later."""
+@pytest.mark.parametrize("bad", ["0", "-1", "-100", "1" + "0" * 400])
+def test_timeout_flag_rejects_invalid_seconds(flag: str, bad: str) -> None:
+    """The parser rejects an integer that cannot represent a positive finite timeout."""
     with pytest.raises(SystemExit) as ex:
-        main(["/dev/null", "-o", "/tmp/nope.pdf", flag, bad])
+        main(["-", "-o", "-", flag, bad])
     # CLI usage errors exit with 40
     assert ex.value.code == 40
 
