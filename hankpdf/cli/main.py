@@ -1250,20 +1250,29 @@ def _write_stdout(data: bytes | str) -> OSError | None:
     :func:`_output_write_failed` with ``target=None``.
     """
     try:
+        # With Python -u the text wrapper can report the full character
+        # count even if the raw file took only part of the encoded data.
+        stream = sys.stdout
+        if (
+            isinstance(data, str)
+            and isinstance(stream, io.TextIOWrapper)
+            and isinstance(stream.buffer, io.RawIOBase)
+        ):
+            data = data.replace("\n", os.linesep).encode(stream.encoding, stream.errors or "strict")
         if isinstance(data, bytes):
-            sys.stdout.flush()
+            stream.flush()
         remaining = memoryview(data) if isinstance(data, bytes) else data
         while remaining:
             count = (
-                sys.stdout.write(remaining)
+                stream.write(remaining)
                 if isinstance(remaining, str)
-                else sys.stdout.buffer.write(remaining)
+                else stream.buffer.write(remaining)
             )
             if count is None or count <= 0:
                 _stdout_closed()
                 return OSError(errno.EIO, "Standard output accepted no data.")
             remaining = remaining[count:]
-        sys.stdout.flush()
+        stream.flush()
     except OSError as exc:
         _stdout_closed()
         return exc
@@ -1890,13 +1899,20 @@ def _write_whole(
     whole for this reason (the line W-SINGLE-CHUNK-OVERSIZE gives it, and
     the report gets chunks-over-cap-1).
     """
+    published = False
+
+    def record_rename() -> None:
+        nonlocal published
+        published = True
+
     try:
-        warn = functools.partial(_decrypted_warning, decrypted=True, label=label)
-        _atomic_write_bytes(args.output, output_bytes, warn if decrypted else None)
+        _atomic_write_bytes(args.output, output_bytes, record_rename if decrypted else None)
     except OSError as exc:
         return _output_write_failed(exc, args.output, label), None
+    finally:
+        # Output to a pipe can block. Restore SIGINT before writing to stderr.
+        protection = _decrypted_warning(decrypted=published, label=label)
     written = _written_file(args.output, output_bytes, tuple(range(1, n_pages + 1)))
-    protection = ("output-not-encrypted",) if decrypted else ()
     if over_cap_reason is None:
         return None, _WriteOutcome([written], warnings=protection)
     written.over_cap = True
@@ -2015,14 +2031,15 @@ def _write_chunks(
         try:
             rc = writer.run(pending, stream, n_pages)
         finally:
-            writer.cleanup()
-            # A failure or interruption can leave complete files behind.
-            # Warn only about the files that reached their final names.
-            if writer.published:
-                decryption_warnings = _decrypted_warning(
-                    decrypted=decrypted or source_decrypted, label=label
-                )
-                _print_split_warnings(writer.meta[: writer.published], label)
+            try:
+                writer.cleanup()
+            finally:
+                # Cleanup itself can be interrupted after publication.
+                if writer.published:
+                    decryption_warnings = _decrypted_warning(
+                        decrypted=decrypted or source_decrypted, label=label
+                    )
+                    _print_split_warnings(writer.meta[: writer.published], label)
     if rc is not None:
         return rc, None
     count = len(writer.files)

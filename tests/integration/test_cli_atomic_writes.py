@@ -161,8 +161,22 @@ def test_quiet_stdout_warns_only_when_the_pdf_loses_protection(tmp_path, monkeyp
     assert locked.read_bytes() == original
 
 
+def _interrupt_staged_cleanup(monkeypatch):
+    import signal
+
+    from hankpdf.cli.main import _ChunkWriter
+
+    cleanup = _ChunkWriter.cleanup
+
+    def interrupt_cleanup(writer):
+        cleanup(writer)
+        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+    monkeypatch.setattr(_ChunkWriter, "cleanup", interrupt_cleanup)
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("delivery", ["whole", "split", "staged"])
+@pytest.mark.parametrize("delivery", ["whole", "split", "staged", "cleanup"])
 def test_interrupt_after_decrypted_rename_warns_before_exit(
     tmp_path, monkeypatch, capsys, delivery
 ):
@@ -180,17 +194,30 @@ def test_interrupt_after_decrypted_rename_warns_before_exit(
         args.extend(["--pages", "1"])
     else:
         args.extend(["--max-output-mb", "0.0005"])
-    if delivery == "staged":
+    if delivery in ("staged", "cleanup"):
         monkeypatch.setattr(cli, "_chunk_pad", lambda n: 4)
 
     replace = pathlib.Path.replace
     retained = []
+    handlers = []
+    write_line = cli._write_stderr
+
+    def observe_warning(line):
+        if "W-OUTPUT-NOT-ENCRYPTED" in line:
+            handlers.append(signal.getsignal(signal.SIGINT))
+        return write_line(line)
+
+    monkeypatch.setattr(cli, "_write_stderr", observe_warning)
+
+    if delivery == "cleanup":
+        _interrupt_staged_cleanup(monkeypatch)
 
     def interrupt(path, target):
         result = replace(path, target)
         if target.parent == tmp_path and target.suffix == ".pdf":
             retained.append(target)
-            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            if delivery != "cleanup":
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
         return result
 
     monkeypatch.setattr(pathlib.Path, "replace", interrupt)
@@ -202,9 +229,12 @@ def test_interrupt_after_decrypted_rename_warns_before_exit(
     finally:
         signal.signal(signal.SIGINT, previous)
     assert capsys.readouterr().err.count("W-OUTPUT-NOT-ENCRYPTED") == 1
+    # A full stderr pipe must still be interruptible.
+    assert handlers == [signal.default_int_handler]
     assert locked.read_bytes() == original
-    assert len(retained) == 1
+    assert len(retained) == (3 if delivery == "cleanup" else 1)
     assert not list(tmp_path.glob("*.partial"))
-    with pikepdf.open(retained[0]) as pdf:
-        assert not pdf.is_encrypted
-        assert len(pdf.pages) == 1
+    for path in retained:
+        with pikepdf.open(path) as pdf:
+            assert not pdf.is_encrypted
+            assert len(pdf.pages) == 1

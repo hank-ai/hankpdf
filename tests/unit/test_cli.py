@@ -136,6 +136,32 @@ def test_stdout_keeps_writing_and_refuses_stalled_output(monkeypatch, payload):
         assert isinstance(_write_stdout(payload), OSError)
 
 
+def test_unbuffered_stdout_reports_the_bytes_delivered(monkeypatch):
+    import sys
+
+    from hankpdf.cli.main import _write_stdout
+
+    received = bytearray()
+
+    class ShortSink(io.RawIOBase):
+        def writable(self):
+            return True
+
+        def write(self, data):
+            received.extend(data[:2])
+            return min(2, len(data))
+
+    # Python uses a write-through text wrapper over a raw file with -u.
+    with (
+        io.TextIOWrapper(ShortSink(), encoding="utf-8", write_through=True) as output,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(sys, "stdout", output)
+        text = '{"status":"ok","word":"caf\u00e9"}'
+        assert _write_stdout(text) is None
+        assert received == text.encode("utf-8")
+
+
 def test_page_progress_can_close_after_interruption_at_first_write(monkeypatch):
     from tqdm import tqdm
 
