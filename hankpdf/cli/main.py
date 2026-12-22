@@ -1656,13 +1656,12 @@ class _ChunkWriter:
             try:
                 shutil.rmtree(self.stage_dir)
             except OSError as exc:
-                print(
+                _write_stderr(
                     _warn(
                         "W-CHUNK-CLEANUP-FAILED",
                         f"staged files may remain in the output directory ({_os_error_cause(exc)})",
                         input_name=self.label,
-                    ),
-                    file=sys.stderr,
+                    )
                 )
             self.stage_dir = None
 
@@ -1818,39 +1817,36 @@ def _print_split_warnings(meta: list[Chunk], label: str | Path | None) -> None:
     """
     links_removed = cross_chunk_removals(meta)
     if links_removed:
-        print(
+        _write_stderr(
             _warn(
                 "W-CHUNK-LINKS-REMOVED",
                 f"{links_removed} link(s), bookmark(s) or named destination(s) "
                 "pointed into another chunk and were removed from the chunk "
                 "that held them.",
                 input_name=label,
-            ),
-            file=sys.stderr,
+            )
         )
     structure_removed = chunk_structure_removals(meta)
     if structure_removed:
-        print(
+        _write_stderr(
             _warn(
                 "W-CHUNK-STRUCTURE-REMOVED",
                 "the split removed document structure from the chunks: "
                 + ", ".join(structure_removed),
                 input_name=label,
-            ),
-            file=sys.stderr,
+            )
         )
     kept_whole = sum(c.pages_kept_whole for c in meta)
     if kept_whole:
         code = chunk_warnings(0, kept_whole)[0]
-        print(
+        _write_stderr(
             _warn(
                 "W-CHUNK-RESOURCES-KEPT",
                 f"{kept_whole} page(s) kept their whole resources in their chunk, so "
                 "image data of pages in other chunks can remain in a chunk "
                 f"(report warning {code}).",
                 input_name=label,
-            ),
-            file=sys.stderr,
+            )
         )
 
 

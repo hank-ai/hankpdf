@@ -136,6 +136,30 @@ def test_stdout_keeps_writing_and_refuses_stalled_output(monkeypatch, payload):
         assert isinstance(_write_stdout(payload), OSError)
 
 
+def test_split_warnings_do_not_mask_an_interrupt_or_reach_stdout(monkeypatch, capsys):
+    import sys
+
+    from hankpdf.cli.main import _print_split_warnings
+    from hankpdf.engine.chunking import Chunk
+
+    meta = [Chunk(b"", (0,), ("link-destination-removed-1", "acroform-1"), pages_kept_whole=1)]
+
+    def interrupt_during_split():
+        try:
+            raise KeyboardInterrupt
+        finally:
+            _print_split_warnings(meta, None)
+
+    closed = io.StringIO()
+    closed.close()
+    with monkeypatch.context() as patch:
+        for sink in (closed, None):
+            patch.setattr(sys, "stderr", sink)
+            with pytest.raises(KeyboardInterrupt):
+                interrupt_during_split()
+    assert not capsys.readouterr().out
+
+
 def test_unbuffered_stdout_reports_the_bytes_delivered(monkeypatch):
     import sys
 
