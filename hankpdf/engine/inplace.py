@@ -1179,8 +1179,8 @@ def _jpeg(
 def _png_idat(image: Image.Image) -> bytes | None:
     """Return the zlib stream of a PNG encoding of ``image`` (PNG predictors), or None.
 
-    The IDAT data of an 8-bit grey or RGB PNG is a valid PDF Flate stream
-    with ``/Predictor 15``. None when the PNG is not 8-bit grey or RGB.
+    The PDF predictor uses the same byte groups as the PNG row filters.
+    Check that the encoder kept the expected number of 8-bit samples.
     """
     buf = io.BytesIO()
     image.save(buf, format="PNG", optimize=True)
@@ -1195,7 +1195,7 @@ def _png_idat(image: Image.Image) -> bytes | None:
         elif kind == b"IDAT":
             idat += body
         pos += 12 + length
-    expected_type = {"L": 0, "RGB": 2}.get(image.mode)
+    expected_type = {"L": 0, "RGB": 2, "RGBA": 6}.get(image.mode)
     if len(header) < 13 or expected_type is None:  # noqa: PLR2004 - IHDR size
         return None
     if header[8] != 8 or header[9] != expected_type or header[12] != 0:  # noqa: PLR2004
@@ -1203,12 +1203,23 @@ def _png_idat(image: Image.Image) -> bytes | None:
     return bytes(idat)
 
 
-def _lossless_edit(image: Image.Image, components: int) -> StreamEdit:
-    """Return the smallest lossless Flate stream of ``image``."""
+def _lossless_edit(image: Image.Image, components: int, *, downsampled: bool = False) -> StreamEdit:
+    """Return the smallest eligible lossless Flate stream of ``image``."""
     raw = image.tobytes()
     best = StreamEdit(data=zlib.compress(raw, 9), filter="/FlateDecode")
-    if image.mode in ("L", "RGB"):
-        idat = _png_idat(image)
+    # Keep the existing size test for a reduced CMYK image. A better
+    # predictor must not make a lossy resize of the inks or mask eligible.
+    if image.mode == "CMYK" and downsampled:
+        return best
+    if image.mode in ("L", "RGB", "CMYK"):
+        if image.mode == "CMYK":
+            # Supply four bytes per pixel to the row filter. No colour
+            # conversion or alpha processing. Only the IDAT bytes go into
+            # the PDF, which keeps the source colour space and soft mask.
+            with Image.frombuffer("RGBA", image.size, raw, "raw", "RGBA", 0, 1) as samples:
+                idat = _png_idat(samples)
+        else:
+            idat = _png_idat(image)
         if idat is not None and len(idat) < len(best.data):
             parms = (
                 ("/Predictor", 15),
@@ -2630,7 +2641,7 @@ def _decide_continuous(  # noqa: C901, PLR0912, PLR0915 - one branch per input k
             if _ssim(decoded, back) < settings.ssim_floor:
                 size, downsample = (src.width, src.height), False
         reference = decoded.resize(size, _DOWNSAMPLE_FILTER) if downsample else decoded
-        flate = _sized_edit(_lossless_edit(reference, components), size)
+        flate = _sized_edit(_lossless_edit(reference, components, downsampled=downsample), size)
         if is_cmyk:
             forms = [(flate, REPLACE_LOSSLESS_REDEFLATED)]
         else:

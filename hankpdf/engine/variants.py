@@ -615,8 +615,6 @@ def _inplace_lossless_lane() -> Iterator[InplaceForm]:
     reason = _inplace_module().REPLACE_LOSSLESS_REDEFLATED
     colours = dict.fromkeys(c.removesuffix("420").removesuffix("444") for c in inplace_colours())
     for colour, predictor in itertools.product(colours, PREDICTORS):
-        if colour == "cmyk" and predictor == "png":
-            continue  # the PNG form is for 8-bit grey and RGB only (inplace._png_idat)
         yield InplaceForm(
             slug=f"{reason}-{colour}-{predictor}",
             reason=reason,

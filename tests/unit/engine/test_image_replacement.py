@@ -45,6 +45,86 @@ def _save(pdf: pikepdf.Pdf) -> bytes:
     return buffer.getvalue()
 
 
+def test_rotated_cmyk_gradient_preserves_ink_samples_mask_and_overprint() -> None:
+    y, x = np.indices((211, 303))
+    inks = np.stack([x, y, x + y, x // 3 + 2 * y], axis=2).astype(np.uint8)
+    mask = (x ^ y).astype(np.uint8)
+    drawing = b"q /Ink gs 0 210 -150 0 200 10 cm /Picture Do Q"
+    with pikepdf.new() as pdf:
+        image = _image(
+            pdf, Image.frombytes("CMYK", (303, 211), inks.tobytes()), pikepdf.Name.DeviceCMYK
+        )
+        image.SMask = _image(pdf, Image.fromarray(mask), pikepdf.Name.DeviceGray)
+        _place(pdf, image, 210, caption=False)
+        page = pdf.pages[0]
+        page.Resources.ExtGState = pikepdf.Dictionary(
+            Ink=pikepdf.Dictionary(OP=True, op=True, OPM=1)
+        )
+        page.Contents = pdf.make_stream(drawing)
+        source = _save(pdf)
+
+    result, report = compress(source, CompressOptions(max_workers=1))
+    assert report.images_replaced_in_place == 1
+    assert len(result) < len(source)
+    with pikepdf.open(io.BytesIO(result)) as output:
+        page = output.pages[0]
+        assert page.Contents.read_bytes() == drawing
+        state = page.Resources.ExtGState.Ink
+        assert state.OP
+        assert state.op
+        assert state.OPM == 1
+        image = page.Resources.XObject.Picture
+        assert image.ColorSpace == pikepdf.Name.DeviceCMYK
+        assert image.DecodeParms.Predictor == 15
+        assert image.DecodeParms.Colors == 4
+        assert image.read_bytes() == inks.tobytes()
+        assert image.SMask.read_bytes() == mask.tobytes()
+
+
+def test_filtered_cmyk_does_not_make_a_lossy_resize_eligible() -> None:
+    # At 400 DPI the resize averages away one-level black and mask detail.
+    # Plain Flate cannot beat this source. It already uses the PNG Sub filter.
+    side = 1024
+    y, x = np.indices((side, side), dtype=np.uint16)
+    inks = np.stack(
+        [np.minimum(x % 512, 511 - x % 512), y // 4, np.zeros_like(x), x % 2], axis=2
+    ).astype(np.uint8)
+    mask = (254 + x % 2).astype(np.uint8)
+    rows = np.ones((side, 1 + 4 * side), dtype=np.uint8)
+    delta = rows[:, 1:].reshape(inks.shape)
+    delta[:, 0] = inks[:, 0]
+    delta[:, 1:] = inks[:, 1:] - inks[:, :-1]
+    with pikepdf.new() as pdf:
+        image = pdf.make_stream(
+            zlib.compress(rows.tobytes(), 1),
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=side,
+            Height=side,
+            BitsPerComponent=8,
+            ColorSpace=pikepdf.Name.DeviceCMYK,
+            Filter=pikepdf.Name.FlateDecode,
+            DecodeParms=pikepdf.Dictionary(
+                Predictor=15, Colors=4, Columns=side, BitsPerComponent=8
+            ),
+        )
+        image.SMask = _image(pdf, Image.fromarray(mask), pikepdf.Name.DeviceGray)
+        assert image.read_bytes() == inks.tobytes()
+        _place(pdf, image, 184, caption=True)
+        page = pdf.pages[0]
+        page.Contents = pdf.make_stream(
+            b"q 184.32 0 0 184.32 12 16 cm /Picture Do Q BT /F1 14 Tf 12 264 Td (Print) Tj ET"
+        )
+        source = _save(pdf)
+
+    result, _ = compress(source, CompressOptions(max_workers=1))
+    with pikepdf.open(io.BytesIO(result), attempt_recovery=False) as output:
+        saved = output.pages[0].Resources.XObject.Picture
+        assert (saved.Width, saved.Height) == (side, side)
+        assert saved.read_bytes() == inks.tobytes()
+        assert saved.SMask.read_bytes() == mask.tobytes()
+
+
 def test_shared_photo_keeps_resolution_for_the_large_print_and_selectable_caption(
     monkeypatch,
 ) -> None:
