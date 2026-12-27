@@ -80,9 +80,8 @@ CliErrorCode = Literal[
     "E-HOST-RESOURCE",
     # 0.4.x: every failed output write (single file, chunk, image page).
     "E-OUTPUT-WRITE",
-    # 2026-11-12: every usage error (exit 40, and the exit 2
-    # of the argument parser).
     "E-USAGE",
+    "E-INTERRUPTED",
 ]
 
 WARN_PREFIX: Final = "[hankpdf] warning"

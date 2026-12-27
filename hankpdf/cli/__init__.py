@@ -1,1 +1,1 @@
-"""CLI package. Entry point is ``hankpdf.cli.main:main``."""
+"""CLI package. The terminal entry point is ``hankpdf.cli.main:console``."""

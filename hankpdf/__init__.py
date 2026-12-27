@@ -81,6 +81,7 @@ from hankpdf.types import (
     ProgressEvent,
     TriageReport,
     VerifierResult,
+    _is_finite_number,
 )
 from hankpdf.utils.text import format_page_list_short
 
@@ -265,15 +266,10 @@ def _validate_timeouts(options: CompressOptions) -> None:
     1.1, _check_total_timeout). Then each page wait is still bounded by the
     per-page timeout. The CLI refuses 0 for both flags at parse time.
     """
-    import math
 
     def _number(name: str) -> float:
         value = getattr(options, name)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-        ):
+        if not _is_finite_number(value):
             msg = f"{name} must be a finite number of seconds (got {value!r})"
             raise ValueError(msg)
         return float(value)

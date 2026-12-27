@@ -69,13 +69,41 @@ def test_cli_end_to_end_happy_path(tmp_path, capsys) -> None:  # type: ignore[no
 def test_cli_json_report(tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
     in_path = _make_pdf(tmp_path)
     out_path = tmp_path / "out.pdf"
-    rc = main([str(in_path), "-o", str(out_path), "--report", "json"])
+    rc = main([str(in_path), "-o", str(out_path), "--report", "json", "--use-report-exit-code"])
     assert rc == 0
     out = capsys.readouterr().out
     data = json.loads(out)
+    assert data["status"] == "ok"
+    assert data["exit_code"] == 0
     assert "ratio" in data
     assert "input_bytes" in data
     assert data["pages"] == 1
+
+
+@pytest.mark.integration
+def test_passthrough_exit_code_matches_the_report_on_request(tmp_path, capsys):
+    from hankpdf import CompressOptions, compress
+    from tests.product_fixtures import native_document
+
+    source = native_document(1)
+    original = tmp_path / "original.pdf"
+    original.write_bytes(source)
+    result, report = compress(source, options=CompressOptions(min_input_mb=1))
+    assert result == source
+    assert report.status == "passed_through"
+    assert report.exit_code == 2
+    for expected, flags in ((0, []), (2, ["--use-report-exit-code"])):
+        output = tmp_path / f"out-{expected}.pdf"
+        rc = main(
+            [str(original), "-o", str(output), "--min-input-mb", "1", "--report", "json", *flags]
+        )
+        assert rc == expected
+        data = json.loads(capsys.readouterr().out)
+        assert data["exit_code"] == report.exit_code
+        assert data["status"] == report.status
+        assert data["warnings"] == list(report.warnings)
+        assert output.read_bytes() == source
+    assert original.read_bytes() == source
 
 
 @pytest.mark.integration

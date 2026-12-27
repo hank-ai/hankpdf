@@ -32,6 +32,18 @@ HINT: re-run with --user "\$(id -u):\$(id -g)" so the container runs
 
 See docker/README.md for details and macOS/Windows notes.
 EOF
+    # The CLI accepts an unambiguous prefix of a long option. In report
+    # mode, exit 2 means that the command delivered a PDF successfully.
+    for arg in "$@"; do
+        case "$arg" in
+            --) break ;;
+            --u*)
+                case --use-report-exit-code in
+                    "$arg"*) exit 30 ;;
+                esac
+                ;;
+        esac
+    done
     exit 2
 fi
 

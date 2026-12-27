@@ -85,15 +85,16 @@ The full table, with every floor, is in [docs/SPEC.md](docs/SPEC.md) section 1.3
 
 ## Passthrough on low compressibility
 
-By default HankPDF returns the input **unchanged** if the achieved ratio
-is below **1.5×**: producing an output larger than the input serves
-no one. The report then has `status="passed_through"`, `exit_code` 2 and
-the warning code `passthrough-ratio-floor`; `report.output_sha256`
-equals `report.input_sha256` and the verifier is marked `"skipped"` with
-fail-closed sentinels so downstream gates can't mistake passthrough for
-a clean verified run. Known defect: the CLI process exits 0, not 2, on a
-passthrough (docs/SPEC.md section 2.2). Read `status` in the
-`--report json` output to detect it.
+HankPDF keeps the original pages if the ratio is below the default **1.5×**.
+The report shows `status="passed_through"`, `exit_code=2` and the warning
+`passthrough-ratio-floor`. The verifier status is `skipped`.
+The input and output hashes match for a complete file without splitting.
+
+The CLI exits 0 after a successful passthrough by default.
+Use `--use-report-exit-code` to get exit 2 for a passthrough.
+Use `--report json` to read the status and warnings.
+For file output, check `output_files` for byte counts, hashes and page numbers.
+The correlation file lists the output names.
 
 Overrides:
 

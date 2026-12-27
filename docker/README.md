@@ -11,6 +11,12 @@ docker pull ghcr.io/hank-ai/hankpdf:latest
 
 ## Run
 
+If the container cannot write to `/data`, it stops before it starts the CLI.
+This check gives exit 2 by default.
+Use `--use-report-exit-code` to get exit 30 for this failure and exit 2 for
+a successful PDF passthrough. Check the current `--report json` result before
+you use an output file.
+
 ```bash
 # Linux
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/data" \

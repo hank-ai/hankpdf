@@ -56,7 +56,7 @@ Repository = "https://github.com/hank-ai/hankpdf"
 Issues = "https://github.com/hank-ai/hankpdf/issues"
 
 [project.scripts]
-hankpdf = "hankpdf.cli.main:main"
+hankpdf = "hankpdf.cli.main:console"
 
 [project.optional-dependencies]
 test = [
