@@ -24,7 +24,7 @@
 # form-field values, and encryption keys. SECURITY.md and docs/ROADMAP.md
 # mandate libqpdf >= 11.6.3. The runtime stage checks the library loaded by
 # the installed pikepdf wheel after the locked Python environment is ready.
-FROM python:3.14-slim-trixie@sha256:b877e50bd90de10af8d82c57a022fc2e0dc731c5320d762a27986facfc3355c1 AS builder
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS builder
 
 # Pin every apt package to the exact version currently in trixie/main
 # (as of Wave 5). Pinning matters for reproducibility: without `=<version>`,
@@ -80,7 +80,7 @@ RUN JBIG2ENC_COMMIT="$(python3 -c 'import json; print(json.load(open("/tmp/versi
 # -----------------------------------------------------------------------------
 # Same base + digest as the builder — see note above. If you regenerate the
 # digest, update BOTH FROM lines in lockstep.
-FROM python:3.14-slim-trixie@sha256:b877e50bd90de10af8d82c57a022fc2e0dc731c5320d762a27986facfc3355c1 AS runtime
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS runtime
 
 # Build metadata passed from the docker workflow. Defaults keep local
 # `docker build` working without requiring every build-arg on the CLI;
